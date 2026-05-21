@@ -28,8 +28,11 @@ if [ ! -f "$SOURCE" ]; then
     exit 2
 fi
 
-# Check if regeneration is needed
-if [ ! -f "$TARGET" ] || [ "$SOURCE" -nt "$TARGET" ]; then
+# Check if regeneration is needed. `! -s` faengt sowohl "fehlt" als auch
+# "existiert aber leer" — letzteres tritt auf, wenn das Image mit leer.yml
+# gebaut wurde (yq-Output 0 Bytes) und der Path-Watcher erst NACH dem
+# cloudinit-First-Boot-Write von dfld.yml aktiv wird, also den Write verpasst.
+if [ ! -s "$TARGET" ] || [ "$SOURCE" -nt "$TARGET" ]; then
     echo "Regenerating $TARGET from $SOURCE..."
     
     # Create directory if it doesn't exist

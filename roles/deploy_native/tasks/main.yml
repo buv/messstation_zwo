@@ -178,15 +178,46 @@
     mode: '0644'
 
 - name: Create nano collection target
+  # Wants/After auf dfld-nano-env.service: env-Generierung MUSS vor allen
+  # Connectoren laufen — sonst lesen die mit der leer.yml-Image-Variante.
   ansible.builtin.copy:
     dest: /etc/systemd/system/dfld-nano.target
     content: |
       [Unit]
       Description=DFLD nano connectors
-      After=mosquitto.service network-online.target
+      After=mosquitto.service network-online.target dfld-nano-env.service
+      Wants=dfld-nano-env.service
 
       [Install]
       WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Create nano env-generator service (boot-time)
+  # Loest das Path-Watcher-Race: dfld-nano-reload.path startet typischerweise
+  # NACH dem dfld.yml-Write (cloudinit beim First-Boot bzw. TUI-Save+Reboot),
+  # verpasst den Modify-Trigger und liesse dfld_user.env auf Image-Build-Stand.
+  # Dieser oneshot-Service läuft bei jedem Boot vor dfld-nano.target und
+  # regeneriert dfld_user.env aus der aktuellen dfld.yml.
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/dfld-nano-env.service
+    content: |
+      [Unit]
+      Description=Generate dfld_user.env from dfld.yml on boot
+      ConditionPathExists={{ conf_dir }}/dfld.yml
+      Before=dfld-nano.target
+      PartOf=dfld-nano.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/dfld-generate-env.sh {{ conf_dir }}/dfld.yml {{ nano_envdir }}/dfld_user.env {{ dfld_user }}:{{ dfld_user }}
+      RemainAfterExit=yes
+      # exit 0 = regen, exit 1 = up-to-date — beides Erfolg
+      SuccessExitStatus=0 1
+
+      [Install]
+      WantedBy=dfld-nano.target
     owner: root
     group: root
     mode: '0644'
@@ -272,12 +303,13 @@
   ansible.builtin.systemd:
     daemon_reload: true
 
-- name: Enable nano target and config-reload path watcher
+- name: Enable nano target, env-generator service, and config-reload path watcher
   ansible.builtin.systemd:
     name: "{{ item }}"
     enabled: true
   loop:
     - dfld-nano.target
+    - dfld-nano-env.service
     - dfld-nano-reload.path
 
 - name: Enable connector units

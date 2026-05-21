@@ -32,7 +32,6 @@ nano_connectors:
       DNMS_I2C_ADDRESS: "0x55"
       BME280_I2C_ADDRESS: "0x76"
       I2C_BUS: "1"
-      DNMS_MICROPHONE_TYPE: "{{ dnms_microphone_type | default('28') }}"
       UDP_LISTEN_PORT: "11883"
       STARTUP_DELAY: "30"
       LOG_LEVEL: "INFO"
@@ -49,20 +48,12 @@ nano_connectors:
     enabled: "{{ (dfld_legacy | default('')) | string | length > 0 }}"
     environment:
       MQTT_TOPIC: "dfld/sensors/noise/spl/#"
-      DFLD_REGION: "{{ dfld_region }}"
-      DFLD_STATION: "{{ dfld_station }}"
-      DFLD_CKSUM: "{{ dfld_cksum | default('') }}"
-      DFLD_LIVEVIEW: "{{ dfld_liveview | default('') }}"
       LOG_LEVEL: "INFO"
 
   - name: tsdb2ftp
     script: tsdb2ftp.py
     enabled: "{{ (dfld_legacy | default('')) | string | length > 0 }}"
     environment:
-      DFLD_REGION: "{{ dfld_region }}"
-      DFLD_STATION: "{{ dfld_station }}"
-      DFLD_CKSUM: "{{ dfld_cksum | default('') }}"
-      DFLD_LEGACY: "{{ dfld_legacy | default('') }}"
       INFLUXDB_MEASUREMENT: "spl"
       LOG_LEVEL: "INFO"
 
@@ -70,9 +61,6 @@ nano_connectors:
     script: tsdb2http.py
     enabled: "{{ (dfld_backfill_interval | default('off')) != 'off' }}"
     environment:
-      DFLD_REGION: "{{ dfld_region }}"
-      DFLD_STATION: "{{ dfld_station }}"
-      DFLD_BACKFILL_INTERVAL: "{{ dfld_backfill_interval | default('hourly') }}"
       DFLD_INGEST_URL: "{{ dfld_ingest_url | default('https://ingest.dfld.de') }}"
       DFLD_CLIENT_CERT: "{{ dfld_dir }}/certs/client-cert.pem"
       DFLD_CLIENT_KEY: "{{ dfld_dir }}/certs/client-key.pem"
@@ -86,11 +74,6 @@ nano_connectors:
          and (osm_sensors | default('')) | string | length > 0
          and (osm_api_key | default('')) | string | length > 0 }}
     environment:
-      OSM_STATION_ID: "{{ osm_station_id | default('') }}"
-      OSM_SENSORS: "{{ osm_sensors | default('') }}"
-      OSM_API_KEY: "{{ osm_api_key | default('') }}"
-      OSM_INTERVAL: "{{ osm_interval | default('300') }}"
-      OSM_API_URL: "{{ osm_api_url | default('https://api.opensensemap.org') }}"
       LOG_LEVEL: "INFO"
 
   - name: mqtt2mqtt
@@ -100,9 +83,6 @@ nano_connectors:
          and (mqtt_bridged_rename | default('')) | string | length > 0
          and (dfld_live_enabled | default(true)) | bool }}
     environment:
-      MQTT_BRIDGED_BROKER: "{{ mqtt_bridged_broker | default('') }}"
-      MQTT_BRIDGED_RENAME: "{{ mqtt_bridged_rename | default('') }}"
-      MQTT_BRIDGED_TLS: "{{ mqtt_bridged_tls | default('') }}"
       MQTT_TLS_CA_CERT: "{{ dfld_dir }}/certs/ca-cert.pem"
       MQTT_TLS_CLIENT_CERT: "{{ dfld_dir }}/certs/client-cert.pem"
       MQTT_TLS_CLIENT_KEY: "{{ dfld_dir }}/certs/client-key.pem"
