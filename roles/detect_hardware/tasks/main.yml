@@ -1,7 +1,7 @@
 ---
 
-- name: Detect hardware on Raspberry Pi
-  # when: ansible_facts.architecture == 'aarch64'
+- name: Detect hardware on Raspberry Pi (container-based, mini/full)
+  when: deployment_mode != 'nano'
   block:
     - name: Run hardware detection in docker container
       ansible.builtin.command: docker run --rm --privileged -v /dev:/dev:ro dfld_box python detect_hw.py
@@ -18,11 +18,28 @@
         hw_conf:
           BME280_AVAILABLE: 0
           SSD1306_AVAILABLE: 0
-          
+
           DFLD_DNMS_AVAILABLE: 0
           DFLD_LEGACY_AVAILABLE: 0
           DNMS_I2C_AVAILABLE: 0
           ADSB_AVAILABLE: 0
+
+- name: Hardware detection placeholder for nano
+  # nano hat keinen dfld_box-Container, ueber den detect_hw.py liefe.
+  # sensor2mqtt fuehrt zur Laufzeit ohnehin eine eigene Sensor-Erkennung
+  # durch — hw_conf ist im nano-Modus nur fuer die Installations-Zusammen-
+  # fassung relevant und wird daher neutral vorbelegt.
+  when: deployment_mode == 'nano'
+  ansible.builtin.set_fact:
+    hw_conf:
+      BME280_AVAILABLE: 0
+      SSD1306_AVAILABLE: 0
+      DFLD_DNMS_AVAILABLE: 0
+      DFLD_LEGACY_AVAILABLE: 0
+      DNMS_I2C_AVAILABLE: 0
+      ADSB_AVAILABLE: 0
+    detect_hw_response:
+      failed: false
 
 - name: Check if dfld.yml exists on target system
   ansible.builtin.stat:

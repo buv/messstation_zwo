@@ -12,19 +12,37 @@
     - name: Check deployment mode
       ansible.builtin.assert:
         that:
-          - deployment_mode in ['mini', 'full']
-        fail_msg: "Invalid deployment_mode '{{ deployment_mode }}'. Allowed values are 'mini' and 'full'."
+          - deployment_mode in ['mini', 'full', 'nano']
+        fail_msg: "Invalid deployment_mode '{{ deployment_mode }}'. Allowed values are 'mini', 'full' and 'nano'."
         success_msg: "Deployment mode '{{ deployment_mode }}' is valid."
 
   roles:
     - role: configure-raspi
+    # Docker-Stack: nur mini/full. nano laeuft komplett ohne Docker.
     - role: geerlingguy.docker
       vars:
         docker_users:
           - "{{ dfld_user }}"
+        # Docker schreibt Container-Logs per Default unbegrenzt nach
+        # /var/lib/docker/containers/<id>/*-json.log. Daemon-weites
+        # Rotations-Default: 10 MB je Datei, 3 Dateien je Container —
+        # ~30 MB worst case je Container, gesamt fuer ~12 Container in
+        # full-Mode ~360 MB. Aenderung greift erst bei (neu) erstellten
+        # Containern; bestehende behalten ihre Logging-Config bis zur
+        # Recreation.
+        docker_daemon_options:
+          log-driver: "json-file"
+          log-opts:
+            max-size: "10m"
+            max-file: "3"
+      when: deployment_mode != "nano"
     - role: build-images
+      when: deployment_mode != "nano"
     - role: detect_hardware
     - role: deploy_container
+      when: deployment_mode != "nano"
+    - role: deploy_native
+      when: deployment_mode == "nano"
     - role: configure-grafana
       when: deployment_mode == "full"
 
@@ -98,8 +116,39 @@
           - '------------------------------------------------------------------------------------------------------'
           - ''
 
+    - name: Ready message nano installation
+      when:
+        - not detect_hw_response.failed
+        - deployment_mode == "nano"
+      ansible.builtin.debug:
+        msg:
+          - ''
+          - '------------------------------------------------------------------------------------------------------'
+          - ''
+          - 'DFLD Messstation ZWO (nano) is{{ (detect_hw_response.failed) | ternary(" not ", " ") }}ready.'
+          - ''
+          - 'nano mode runs without Docker: mosquitto is a native service, the'
+          - 'connectors are native systemd services, persistence is a local SQLite'
+          - 'archive ({{ dfld_dir }}/data/dfld.sqlite).'
+          - ''
+          - 'Status:  dfld-status      Config:  dfld-config'
+          - 'Services: systemctl status dfld-nano.target'
+          - ''
+          - '{{ (detect_hw_response.failed) | ternary("You may look around. But nothing will be measured.", "Happy measuring!") }}'
+          - ''
+          - '------------------------------------------------------------------------------------------------------'
+          - 'Hardware setup:'
+          - ''
+          - '  DFLD DNMS detect:        {{ (hw_conf.DFLD_DNMS_AVAILABLE == 1) | ternary("true", "false") }}'
+          - '  DFLD_LEGACY detect:      {{ (hw_conf.DFLD_LEGACY_AVAILABLE == 1) | ternary("true", "false") }}'
+          - '  DNMS_I2C detect:         {{ (hw_conf.DNMS_I2C_AVAILABLE == 1) | ternary("true", "false") }}'
+          - '  BME280 sensor detect:    {{ (hw_conf.BME280_AVAILABLE == 1) | ternary("true", "false") }}'
+          - '  SSD1306 display detect:  {{ (hw_conf.SSD1306_AVAILABLE == 1) | ternary("true", "false") }}'
+          - '------------------------------------------------------------------------------------------------------'
+          - ''
+
     - name: Check if reboot is required
-      when: 
+      when:
         - check_reboot.stat.exists
         - ansible_connection != 'local'
       block:

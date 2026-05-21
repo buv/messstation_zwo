@@ -32,6 +32,18 @@ mqtt            808KiB / 416.1MiB     0.19%     0.12%
 influxdb        11.88MiB / 416.1MiB   2.85%     0.66%
 ```
 
+### Version Nano
+Die Version Nano hat denselben Funktionsumfang wie die Version Mini, kommt
+aber **ohne Docker** aus: mosquitto läuft als natives Paket, die Connectoren
+als native systemd-Services, und als Persistenz dient eine lokale
+SQLite-Datei statt InfluxDB. Das spart den Docker-Daemon-Overhead und die
+Installationszeit fürs Image-Bauen — gedacht für den ressourcenknappen
+Raspberry Pi Zero 2W. Details: [docs/nano-mode.md](docs/nano-mode.md).
+
+#### Voraussetzungen
+- Ein Raspberry Pi Zero 2W oder mehr
+- Ein Schallpegelsensor, entweder AK-Modul Bus oder vorzugsweise [DNMS](https://github.com/hbitter/DNMS), der über USB mit 1Hz dBA-gewichtete Schallpegeldaten liefert
+
 ### Version Full
 Die Version Full enthält alle Funktionen der Version Mini und unterstützt zusätzlich noch einen lokal angebundenen USB ADS-B Empfänger sowie ein Grafana-Dashboard. Der ADS-B Datenstrom wird verwendet um lokal einen Überflug zu erkennen und ihn im Grafana-Dashboard des Schalldruckpegels zu markieren. Zu jedem dieser erkannten Überflüge sind lokal Details des Flugzeugs (Kennzeichen, Typ) und ein Link bei adsbexchange.com auf das Exemplar dargestellt.
 
@@ -77,7 +89,7 @@ vi dfld.yml
 **Erster Aufruf** — baut den Controller-Container (einmalig) und erzeugt im Container einen SSH-Schlüssel. Das Skript druckt anschließend Hinweise und beendet sich ohne Deployment:
 
 ```bash
-./install_messstation.sh --mode [full|mini] <IP>
+./install_messstation.sh --mode [full|mini|nano] <IP>
 ```
 
 Pubkey auf den Pi bringen (einmalig, vom Host aus):
@@ -99,7 +111,7 @@ Ohne dieses Archiv läuft die Pi lokal (Sensor + InfluxDB-Buffer), kann aber kei
 **Zweiter Aufruf** — führt das eigentliche Deployment aus:
 
 ```bash
-./install_messstation.sh --mode [full|mini] <IP>
+./install_messstation.sh --mode [full|mini|nano] <IP>
 ```
 
 **Escape-Hatches:**
@@ -118,7 +130,7 @@ cd messstation_zwo
 vi inventory.yml
 vi dfld.yml
 
-./install_messstation.sh --mode [full|mini]
+./install_messstation.sh --mode [full|mini|nano]
 ```
 
 Mehr zum Thema `ansible.cfg` und Inventorys findet sich in der [Ansible Dokumentation](https://docs.ansible.com/ansible/latest/index.html).

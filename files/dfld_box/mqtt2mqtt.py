@@ -18,7 +18,7 @@ LOCAL_MQTT = os.getenv('MQTT_SERVER', 'mqtt:1883')
 REMOTE_MQTT = os.getenv('MQTT_BRIDGED_BROKER', '')  # e.g. "broker.emqx.io:8883"
 TOPIC_REWRITE = os.getenv('MQTT_BRIDGED_RENAME', '')  # e.g. "dfld/sensors/noise/ sensebox/cindy-s-test/"
 USE_TLS = os.getenv('MQTT_BRIDGED_TLS', 'false').lower() in ['true', 'yes', '1']
-STATION_ID = os.getenv('DFLD_STATION_ID', 'unknown')
+STATION_ID = 'dfld-' + os.getenv('DFLD_STATION_ID', 'unknown')
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
 
 logging.basicConfig(format='%(asctime)s - %(levelname)s:%(message)s', level=LOG_LEVEL)

@@ -1,0 +1,30 @@
+---
+# Gemeinsame Journal-Konfig fuer alle Deployment-Modi (mini/full/nano).
+# Eingebunden aus deploy_container/tasks/main.yml direkt (include_tasks) und
+# aus roles/deploy_native/ per include_role + tasks_from.
+
+- name: Ensure /etc/systemd/journald.conf.d exists
+  # Debian ships den drop-in-Ordner nicht standardmaessig — `copy` legt
+  # kein Parent-Directory an, daher hier explizit.
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Cap systemd-journald disk usage at 1 GB
+  ansible.builtin.copy:
+    src: journald-dfld.conf
+    dest: /etc/systemd/journald.conf.d/dfld.conf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart systemd-journald
+
+- name: Remove legacy nano-only journald drop-in if present
+  # Vorgaenger-Datei aus der Zeit, als der Cap nur in deploy_native existierte.
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d/dfld-nano.conf
+    state: absent
+  notify: restart systemd-journald

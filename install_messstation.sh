@@ -11,7 +11,8 @@ usage() {
   cat <<EOF
 Usage: $0 [--mode MODE] [host_ip]
 
-  --mode MODE   Optional. "mini" (default) or "full".
+  --mode MODE   Optional. "mini" (default), "full" or "nano".
+                nano = ohne Docker, mosquitto nativ, SQLite statt InfluxDB.
   host_ip       Optional positional IP address (default: localhost).
   -h, --help    Show this help.
 EOF
@@ -43,8 +44,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # validate mode
-if [[ "${MODE}" != "mini" && "${MODE}" != "full" ]]; then
-  echo "Error: invalid mode '${MODE}'. Allowed: mini, full" >&2; usage; exit 1
+if [[ "${MODE}" != "mini" && "${MODE}" != "full" && "${MODE}" != "nano" ]]; then
+  echo "Error: invalid mode '${MODE}'. Allowed: mini, full, nano" >&2; usage; exit 1
 fi
 
 # Re-exec inside controller container for remote deployments, so every

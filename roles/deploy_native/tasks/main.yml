@@ -1,0 +1,300 @@
+---
+# nano-Modus: native Installation ohne Docker. mosquitto per apt, die
+# Python-Connectoren als systemd-Services in einem venv, SQLite statt
+# InfluxDB. mini/full bleiben davon unberuehrt.
+
+# --- Werkzeuge (modus-unabhaengig, aus der deploy_container-Rolle) ----------
+
+- name: Install dfld-generate-env.sh script
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: install_generate_script.yml
+
+- name: Install dfld-config TUI
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: install_dfld_config.yml
+
+- name: Install dfld-status TUI
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: install_dfld_status.yml
+
+- name: Capture version information
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: capture_version.yml
+
+- name: Optimize memory usage (nano targets the Pi Zero 2W)
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: optimize_memory.yml
+
+# --- Native Pakete ---------------------------------------------------------
+
+- name: Install native packages (mosquitto, python venv, display fonts)
+  ansible.builtin.apt:
+    name:
+      - mosquitto
+      - python3
+      - python3-venv
+      - python3-pip
+      # fonts-dejavu-core liefert /usr/share/fonts/truetype/dejavu/*.ttf —
+      # ohne diese TrueType-Schrift faellt SSD1306DataSink auf die winzige
+      # PIL-Default-Bitmap zurueck (dBA-Zahl wird klein statt gross).
+      - fonts-dejavu-core
+    state: present
+    update_cache: true
+
+- name: Configure mosquitto for the local DFLD bus
+  ansible.builtin.copy:
+    src: mosquitto-dfld.conf
+    dest: /etc/mosquitto/conf.d/dfld.conf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart mosquitto
+
+- name: Enable and start mosquitto
+  ansible.builtin.systemd:
+    name: mosquitto
+    enabled: true
+    state: started
+
+- name: Cap systemd-journald disk usage (shared task)
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: configure_journald.yml
+
+- name: Add dfld user to hardware and journal groups
+  # dialout/i2c: Zugriff auf serielle bzw. I2C-Sensoren.
+  # systemd-journal: damit dfld-status die Connector-Logs auch ohne sudo
+  # lesen kann (journalctl-basierte Datenfluss-Anzeige).
+  ansible.builtin.user:
+    name: "{{ dfld_user }}"
+    groups: dialout,i2c,systemd-journal
+    append: true
+
+# --- Verzeichnisse + Anwendungscode ----------------------------------------
+
+- name: Create nano directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ dfld_user }}"
+    group: "{{ dfld_user }}"
+    mode: '0755'
+  loop:
+    - "{{ nano_app }}"
+    - "{{ nano_data }}"
+    - "{{ nano_envdir }}"
+    - "{{ nano_certs }}"
+    - "{{ nano_state }}"
+
+- name: Deploy dfld_box application code
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/dfld_box/"
+    dest: "{{ nano_app }}/"
+    owner: "{{ dfld_user }}"
+    group: "{{ dfld_user }}"
+    mode: '0644'
+
+- name: Install Python requirements into venv
+  ansible.builtin.pip:
+    requirements: "{{ nano_app }}/requirements-nano.txt"
+    virtualenv: "{{ nano_venv }}"
+    virtualenv_command: /usr/bin/python3 -m venv
+  become: true
+  become_user: "{{ dfld_user }}"
+
+# --- Konfiguration / Datenbank ---------------------------------------------
+
+- name: Write deployment-mode marker
+  ansible.builtin.copy:
+    content: "nano\n"
+    dest: "{{ dfld_dir }}/deployment-mode"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Generate connectors/dfld_user.env from dfld.yml
+  ansible.builtin.command:
+    cmd: >-
+      /usr/local/bin/dfld-generate-env.sh {{ conf_dir }}/dfld.yml
+      {{ nano_envdir }}/dfld_user.env {{ dfld_user }}:{{ dfld_user }}
+  register: generate_env_result
+  changed_when: generate_env_result.rc == 0
+  failed_when: generate_env_result.rc == 2
+
+- name: Render static dfld_native.env
+  ansible.builtin.template:
+    src: dfld_native.env.j2
+    dest: "{{ nano_envdir }}/dfld_native.env"
+    owner: "{{ dfld_user }}"
+    group: "{{ dfld_user }}"
+    mode: '0644'
+
+- name: Initialize SQLite database (schema lives in the dfld.tsdb lib)
+  ansible.builtin.command:
+    cmd: "{{ nano_venv }}/bin/python -m dfld.tsdb --backend sqlite --path {{ nano_db }} init"
+    chdir: "{{ nano_app }}"
+    creates: "{{ nano_db }}"
+  become: true
+  become_user: "{{ dfld_user }}"
+
+- name: Extract DFLD client certificates
+  # Gemeinsame Cert-Logik mit dem Container-Deploy — eine Quelle der
+  # Wahrheit (inkl. --strip-components=1 fuer das mqtt-certs/-Top-Verzeichnis
+  # im tgz). Siehe roles/deploy_container/tasks/extract_certs.yml.
+  ansible.builtin.include_role:
+    name: deploy_container
+    tasks_from: extract_certs.yml
+
+# --- systemd: Pre-Check, Reload-Watcher, Sammel-Target ---------------------
+
+- name: Create nano pre-start check service (freeze marker + config validation)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/dfld-nano-precheck.service
+    content: |
+      [Unit]
+      Description=DFLD nano pre-start checks (freeze marker, config validation)
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      # Freeze-Marker liegt in /boot/firmware/ damit er bei SD-Klon mitgeht.
+      ExecStartPre=/bin/bash -c '\
+        if [ -f /boot/firmware/dfld-freeze ]; then \
+          /usr/bin/logger -t dfld-nano "FREEZE marker present, refusing startup"; \
+          exit 1; \
+        fi'
+      ExecStart=/usr/local/bin/dfld-config validate
+
+      [Install]
+      WantedBy=dfld-nano.target
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Create nano collection target
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/dfld-nano.target
+    content: |
+      [Unit]
+      Description=DFLD nano connectors
+      After=mosquitto.service network-online.target
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Create nano config-reload service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/dfld-nano-reload.service
+    content: |
+      [Unit]
+      Description=Reload DFLD nano connectors if dfld.yml changed
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/bash -c '\
+        if [ -f /boot/firmware/dfld-freeze ]; then \
+          echo "FREEZE active — skip reload"; exit 0; \
+        fi; \
+        if ! /usr/local/bin/dfld-config validate; then \
+          echo "dfld.yml invalid — skip reload"; exit 0; \
+        fi; \
+        if /usr/local/bin/dfld-generate-env.sh {{ conf_dir }}/dfld.yml {{ nano_envdir }}/dfld_user.env {{ dfld_user }}:{{ dfld_user }}; then \
+          echo "Environment file updated, restarting connectors..."; \
+          /usr/bin/systemctl restart dfld-nano.target; \
+        else \
+          echo "Environment file up to date, no reload needed"; \
+        fi'
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Create nano config-reload path watcher
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/dfld-nano-reload.path
+    content: |
+      [Unit]
+      Description=Watch dfld.yml for DFLD nano config changes
+
+      [Path]
+      PathModified={{ conf_dir }}/dfld.yml
+      Unit=dfld-nano-reload.service
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: '0644'
+
+# --- systemd: Connector-Units ----------------------------------------------
+
+- name: Create connector units for enabled connectors
+  ansible.builtin.template:
+    src: dfld-connector.service.j2
+    dest: "/etc/systemd/system/dfld-{{ item.name }}.service"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ nano_connectors }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.enabled | bool
+
+- name: Stop and disable connectors that are no longer enabled
+  ansible.builtin.systemd:
+    name: "dfld-{{ item.name }}.service"
+    state: stopped
+    enabled: false
+  loop: "{{ nano_connectors }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not (item.enabled | bool)
+  failed_when: false
+
+- name: Remove unit files of disabled connectors
+  ansible.builtin.file:
+    path: "/etc/systemd/system/dfld-{{ item.name }}.service"
+    state: absent
+  loop: "{{ nano_connectors }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not (item.enabled | bool)
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Enable nano target and config-reload path watcher
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+  loop:
+    - dfld-nano.target
+    - dfld-nano-reload.path
+
+- name: Enable connector units
+  ansible.builtin.systemd:
+    name: "dfld-{{ item.name }}.service"
+    enabled: true
+  loop: "{{ nano_connectors }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.enabled | bool
+
+- name: Start the nano connector target
+  ansible.builtin.systemd:
+    name: dfld-nano.target
+    state: restarted
+
+- name: Start the config-reload path watcher
+  ansible.builtin.systemd:
+    name: dfld-nano-reload.path
+    state: started

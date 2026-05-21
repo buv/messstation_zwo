@@ -1,0 +1,11 @@
+# Python-Abhaengigkeiten fuer den nano-Modus (native systemd-Services im
+# venv, ohne Docker). Unterschied zu requirements.txt: kein influxdb-Client
+# — die Persistenz laeuft ueber SQLite (stdlib sqlite3) via dfld.tsdb.
+paho-mqtt==2.1.0
+pyserial==3.5
+numpy==2.3.3
+smbus3==0.5.5
+RPi.bme280==0.2.4
+luma.oled==3.14.0
+requests==2.32.3
+pytz==2024.2

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import argparse
 import json
 import os
 import signal
@@ -8,10 +7,12 @@ import time
 import logging
 from types import SimpleNamespace
 from paho.mqtt import client as mqtt
-from influxdb import InfluxDBClient
+
+from dfld.tsdb import connect, to_ns
 
 # Derive module name for MQTT client ID base
 MODULE_NAME = os.path.basename(__file__).replace('.py', '')
+
 
 def main():
     # create config tuple from environment variables
@@ -22,47 +23,33 @@ def main():
         "qos": int(os.getenv("MQTT_QOS", 0)),
         "keepalive": int(os.getenv("MQTT_KEEPALIVE", 60)),
         "client_id": f"{MODULE_NAME}-{os.getpid()}",
-        "influxdb_server": os.getenv("INFLUXDB_SERVER", "influxdb:8086"),
-        "influxdb_username": os.getenv("INFLUXDB_USERNAME", None),
-        "influxdb_password": os.getenv("INFLUXDB_PASSWORD", None),
-        "influxdb_database": os.getenv("INFLUXDB_DATABASE", "dfld"),
+        "tsdb_backend": os.getenv("TSDB_BACKEND", "influxdb"),
     })
 
     logging.basicConfig(format='%(asctime)s - %(levelname)s:%(message)s', level=config.log_level)
     logging.info(f"Configuration: {config}")
-    
-    # create connection to influxdb v1 — Retry-Loop statt sys.exit:
-    # bei parallelem `docker compose up` startet mqtt2tsdb haeufig
-    # bevor influxdb seine HTTP-API antwortet. Frueher gab es dann
-    # sys.exit(1) + Container-Restart-Spirale (sichtbar als steigender
-    # RestartCount). Jetzt: wir warten 5s und versuchen erneut, max 60x
-    # (= 5 Minuten). Reicht reichlich fuer compose-Startup-Reihenfolgen.
-    host, port = config.influxdb_server.split(':')
-    port = int(port)
-    influx_client = InfluxDBClient(host=host, port=port,
-                                   username=config.influxdb_username,
-                                   password=config.influxdb_password)
+
+    # Persistenz-Lib: Backend (influxdb / sqlite) wird per TSDB_BACKEND
+    # gewaehlt — die Connector-Logik bleibt backend-agnostisch.
+    #
+    # Retry-Loop statt sys.exit: bei parallelem `docker compose up` startet
+    # mqtt2tsdb haeufig bevor influxdb seine HTTP-API antwortet. Frueher gab
+    # es dann sys.exit(1) + Container-Restart-Spirale. Jetzt: 5s warten,
+    # max 60x (= 5 Minuten). Beim SQLite-Backend ist ping() sofort true.
+    tsdb = connect()
     for attempt in range(60):
-        logging.info(f'Connecting to InfluxDB at {host}:{port}...')
-        try:
-            influx_client.ping()
-            logging.info("Connected to InfluxDB.")
+        logging.info(f"Connecting to TSDB ({config.tsdb_backend})...")
+        if tsdb.ping():
+            logging.info("Connected to TSDB.")
             break
-        except Exception as e:
-            logging.warning(f"InfluxDB not ready yet (attempt {attempt+1}/60): {e}")
-            time.sleep(5)
+        logging.warning(f"TSDB not ready yet (attempt {attempt + 1}/60)")
+        time.sleep(5)
     else:
         logging.error("Gave up after 5 minutes; container will exit and be restarted.")
         sys.exit(1)
 
-    # Ensure database exists
-    databases = influx_client.get_list_database()
-    if not any(db['name'] == config.influxdb_database for db in databases):
-        logging.info(f"Database '{config.influxdb_database}' does not exist. Creating...")
-        influx_client.create_database(config.influxdb_database)
-    influx_client.switch_database(config.influxdb_database)
-    logging.info(f"Using InfluxDB database: {config.influxdb_database}")
-        
+    tsdb.init()
+
     # MQTT-Client für MQTT v3.1.1 über TCP, paho-mqtt 2.x callback-API V2.
     client = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -100,39 +87,19 @@ def main():
             if isinstance(data, dict):
                 ts = int(time.time() * 1e9)  # Fallback: aktueller Zeitstempel in Nanosekunden
                 if "ts" in data:
-                    raw_ts = data["ts"]
                     # FORMAT_A: ts ist ISO-8601-String mit μs-Praezision
-                    # (z.B. "2026-05-10T12:30:00.779682Z"). Backwards-compat:
-                    # falls noch jemand int-ns sendet, wird das ebenfalls
-                    # akzeptiert (zum nahtlosen Roll-out).
-                    if isinstance(raw_ts, str):
-                        from datetime import datetime, timezone
-                        dt = datetime.fromisoformat(raw_ts.replace('Z', '+00:00'))
-                        # Drift-frei via timedelta-int-arithmetik. Naiver
-                        # int(dt.timestamp() * 1e9) verliert ca. 48% der μs-Werte
-                        # um 1 μs nach unten (Float-mantissa-Quantisierung bei
-                        # 1.7e18) — was Live/Backfill-Dedup im ReplacingMergeTree
-                        # bricht.
-                        delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
-                        ts = ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
-                    else:
-                        ts = int(raw_ts)
-                    del data["ts"]
+                    # (z.B. "2026-05-10T12:30:00.779682Z"). to_ns() akzeptiert
+                    # auch int-ns (backwards-compat fuer nahtlosen Roll-out)
+                    # und rechnet drift-frei via Integer-Arithmetik um.
+                    ts = to_ns(data.pop("ts"))
                 # move tag keys to separate dict
                 tags = {k: str(data[k]) for k in tag_keys if k in data}
                 for k in tags.keys():
                     del data[k]
-               
-                json_body = [
-                    {
-                        "measurement": topic.split('/')[-1],  # letzter Teil des Topics als Messung
-                        "tags": tags,
-                        "fields": data,
-                        "time": ts
-                    }
-                ]
-                influx_client.write_points(json_body, time_precision='n', protocol='json')
-                logging.debug(f"Data written to InfluxDB: {json_body}")
+
+                measurement = topic.split('/')[-1]  # letzter Teil des Topics
+                tsdb.write(measurement, data, tags, ts)
+                logging.debug(f"Data written to TSDB: {measurement} {data} @ {ts}")
             else:
                 logging.warning(f"Received JSON is not a dict: {data}")
         except json.JSONDecodeError:
@@ -169,13 +136,19 @@ def main():
         port = int(port)
         client.connect_async(host, port, keepalive=config.keepalive)
         client.loop_start()
-        # Hauptschleife: Warten bis Stop
+        # Hauptschleife: Warten bis Stop. Alle TSDB-Zugriffe laufen im
+        # paho-loop-Thread (on_message); der zeitbasierte Flush des
+        # SQLite-Backends greift bei 1-Hz-Strom mit jeder Nachricht.
         while not stop["flag"]:
             time.sleep(0.2)
     finally:
-        # Loop sauber stoppen
+        # Loop sauber stoppen (joint den paho-Thread), dann restliche
+        # gepufferte Punkte festschreiben — close() ist hier wieder
+        # ausschliesslich im Main-Thread.
         client.loop_stop()
+        tsdb.close()
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

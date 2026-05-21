@@ -185,11 +185,17 @@ func boxSummary(s Snapshot) string {
 		connStr = stStatusOK.Render(connStr)
 	}
 
+	infraLabel := "Infrastructure"
+	boxTitle := "Container"
+	if isNano() {
+		infraLabel = "Broker"
+		boxTitle = "Dienste"
+	}
 	body := renderKVBlock([]kvItem{
-		{"Infrastructure", infraStr},
+		{infraLabel, infraStr},
 		{"Connectors", connStr},
 	}) + "\n\n" + stMuted.Render("Details: Ansicht 2")
-	return stBox.Width(30).Render(titleLine("Container") + "\n" + body)
+	return stBox.Width(30).Render(titleLine(boxTitle) + "\n" + body)
 }
 
 func boxDisk(s Snapshot, w int) string {
@@ -242,11 +248,16 @@ func boxFlow(s Snapshot, w int) string {
 		diskStr = fmt.Sprintf("%.0f ops/s, %.0f KB/s", s.DiskOps, s.DiskKB)
 	}
 
+	tsdbName := "InfluxDB"
+	if isNano() {
+		tsdbName = "SQLite"
+	}
+
 	body := renderKVBlock([]kvItem{
 		{"spl/min", splStr},
 		{"Broker publish", brokerStr},
 		{"SD writes", diskStr},
-		{"InfluxDB spl/5m", spl5mStr},
+		{tsdbName + " spl/5m", spl5mStr},
 		{"Flugzeuge sichtbar", aircraftStr},
 		{"Flyover/h", flyHStr},
 		{"tsdb2http last-tx", s.TxAge},

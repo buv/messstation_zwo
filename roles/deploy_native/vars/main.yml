@@ -1,0 +1,110 @@
+---
+# nano-Modus: native Installation ohne Docker.
+nano_venv: "{{ dfld_dir }}/venv"
+nano_app: "{{ dfld_dir }}/app"
+nano_data: "{{ dfld_dir }}/data"
+nano_db: "{{ dfld_dir }}/data/dfld.sqlite"
+nano_envdir: "{{ dfld_dir }}/connectors"
+nano_certs: "{{ dfld_dir }}/certs"
+nano_state: "{{ dfld_dir }}/tsdb2http"
+
+# Connectoren des nano-Modus. `enabled` wird gegen die aus dfld.yml in
+# detect_hardware geflatteten Facts ausgewertet — analog zu den {% if %}
+# in templates/container/connectors-compose.yml.j2. `environment` sind die
+# statischen, connector-spezifischen Variablen; den Rest liefern die
+# EnvironmentFiles dfld_user.env (aus dfld.yml) und dfld_native.env.
+nano_connectors:
+  - name: sensor2mqtt
+    script: sensor2mqtt.py
+    enabled: true
+    environment:
+      MQTT_DATA_TOPIC: "dfld/sensors/noise/spl"
+      MQTT_META_TOPIC: "dfld/metadata/sensors"
+      MQTT_META_SYSTEM_TOPIC: "dfld/metadata/system"
+      MQTT_META_GEO_TOPIC: "dfld/metadata/geo"
+      READOUT_INTERVAL_NOISE: "1.0"
+      READOUT_INTERVAL_AIR: "60.0"
+      RETRY_INTERVAL: "120"
+      DNMS_DEVICE: "{{ dnms_device | default('') }}"
+      DNMS_BAUDRATE: "500000"
+      AK_MODUL_DEVICE: "{{ ak_modul_device | default('') }}"
+      AK_MODUL_BAUDRATE: "9600"
+      DNMS_I2C_ADDRESS: "0x55"
+      BME280_I2C_ADDRESS: "0x76"
+      I2C_BUS: "1"
+      DNMS_MICROPHONE_TYPE: "{{ dnms_microphone_type | default('28') }}"
+      UDP_LISTEN_PORT: "11883"
+      STARTUP_DELAY: "30"
+      LOG_LEVEL: "INFO"
+
+  - name: mqtt2tsdb
+    script: mqtt2tsdb.py
+    enabled: true
+    environment:
+      MQTT_TOPIC: "dfld/sensors/noise/spl/#"
+      LOG_LEVEL: "INFO"
+
+  - name: mqtt2liveview
+    script: mqtt2liveview.py
+    enabled: "{{ (dfld_legacy | default('')) | string | length > 0 }}"
+    environment:
+      MQTT_TOPIC: "dfld/sensors/noise/spl/#"
+      DFLD_REGION: "{{ dfld_region }}"
+      DFLD_STATION: "{{ dfld_station }}"
+      DFLD_CKSUM: "{{ dfld_cksum | default('') }}"
+      DFLD_LIVEVIEW: "{{ dfld_liveview | default('') }}"
+      LOG_LEVEL: "INFO"
+
+  - name: tsdb2ftp
+    script: tsdb2ftp.py
+    enabled: "{{ (dfld_legacy | default('')) | string | length > 0 }}"
+    environment:
+      DFLD_REGION: "{{ dfld_region }}"
+      DFLD_STATION: "{{ dfld_station }}"
+      DFLD_CKSUM: "{{ dfld_cksum | default('') }}"
+      DFLD_LEGACY: "{{ dfld_legacy | default('') }}"
+      INFLUXDB_MEASUREMENT: "spl"
+      LOG_LEVEL: "INFO"
+
+  - name: tsdb2http
+    script: tsdb2http.py
+    enabled: "{{ (dfld_backfill_interval | default('off')) != 'off' }}"
+    environment:
+      DFLD_REGION: "{{ dfld_region }}"
+      DFLD_STATION: "{{ dfld_station }}"
+      DFLD_BACKFILL_INTERVAL: "{{ dfld_backfill_interval | default('hourly') }}"
+      DFLD_INGEST_URL: "{{ dfld_ingest_url | default('https://ingest.dfld.de') }}"
+      DFLD_CLIENT_CERT: "{{ dfld_dir }}/certs/client-cert.pem"
+      DFLD_CLIENT_KEY: "{{ dfld_dir }}/certs/client-key.pem"
+      TSDB2HTTP_STATE_DIR: "{{ dfld_dir }}/tsdb2http"
+      LOG_LEVEL: "INFO"
+
+  - name: tsdb2osm
+    script: tsdb2osm.py
+    enabled: >-
+      {{ (osm_station_id | default('')) | string | length > 0
+         and (osm_sensors | default('')) | string | length > 0
+         and (osm_api_key | default('')) | string | length > 0 }}
+    environment:
+      OSM_STATION_ID: "{{ osm_station_id | default('') }}"
+      OSM_SENSORS: "{{ osm_sensors | default('') }}"
+      OSM_API_KEY: "{{ osm_api_key | default('') }}"
+      OSM_INTERVAL: "{{ osm_interval | default('300') }}"
+      OSM_API_URL: "{{ osm_api_url | default('https://api.opensensemap.org') }}"
+      LOG_LEVEL: "INFO"
+
+  - name: mqtt2mqtt
+    script: mqtt2mqtt.py
+    enabled: >-
+      {{ (mqtt_bridged_broker | default('')) | string | length > 0
+         and (mqtt_bridged_rename | default('')) | string | length > 0
+         and (dfld_live_enabled | default(true)) | bool }}
+    environment:
+      MQTT_BRIDGED_BROKER: "{{ mqtt_bridged_broker | default('') }}"
+      MQTT_BRIDGED_RENAME: "{{ mqtt_bridged_rename | default('') }}"
+      MQTT_BRIDGED_TLS: "{{ mqtt_bridged_tls | default('') }}"
+      MQTT_TLS_CA_CERT: "{{ dfld_dir }}/certs/ca-cert.pem"
+      MQTT_TLS_CLIENT_CERT: "{{ dfld_dir }}/certs/client-cert.pem"
+      MQTT_TLS_CLIENT_KEY: "{{ dfld_dir }}/certs/client-key.pem"
+      MQTT_TLS_INSECURE: "false"
+      LOG_LEVEL: "INFO"

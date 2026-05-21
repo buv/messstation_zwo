@@ -131,6 +131,18 @@ TSDB2HTTP_STATE="/opt/dfld/tsdb2http/last-tx.txt"
 # Connectors-Compose-File. Praktisch unmoeglich am Controller-Host.
 ON_PI=false
 [[ -f "$CONNECTORS_DIR/docker-compose.yml" ]] && ON_PI=true
+# nano-Modus hat kein docker-compose.yml — Erkennung ueber den Marker, den
+# die deploy_native-Rolle schreibt. DFLD_MODE steuert weiter unten, ob
+# Wartungs-Aktionen ueber Docker oder ueber systemd/SQLite laufen.
+DEPLOY_MODE_FILE="/opt/dfld/deployment-mode"
+DFLD_MODE="container"
+if [[ -f "$DEPLOY_MODE_FILE" ]]; then
+    DFLD_MODE=$(tr -d '[:space:]' < "$DEPLOY_MODE_FILE")
+    [[ "$DFLD_MODE" == "nano" ]] && ON_PI=true
+fi
+NANO_VENV_PY="/opt/dfld/venv/bin/python"
+NANO_APP_DIR="/opt/dfld/app"
+NANO_DB="/opt/dfld/data/dfld.sqlite"
 freeze_active() { [[ -f "$FREEZE_MARKER" ]]; }
 
 # Backtitle: bei aktivem Freeze pulsiert der Hinweis oben in der Maske,
@@ -377,7 +389,9 @@ submenu_legacy() {
 # direkten compose-Aufruf falls der Service noch nicht installiert ist
 # (Migrationspfad waehrend Roll-out).
 connectors_stop() {
-    if systemctl list-unit-files dfld-connectors.service &>/dev/null; then
+    if [[ "$DFLD_MODE" == "nano" ]]; then
+        systemctl stop dfld-nano.target 2>&1
+    elif systemctl list-unit-files dfld-connectors.service &>/dev/null; then
         systemctl stop dfld-connectors.service 2>&1
     else
         cd "$CONNECTORS_DIR" && docker compose \
@@ -386,7 +400,9 @@ connectors_stop() {
     fi
 }
 connectors_start() {
-    if systemctl list-unit-files dfld-connectors.service &>/dev/null; then
+    if [[ "$DFLD_MODE" == "nano" ]]; then
+        systemctl start dfld-nano.target 2>&1
+    elif systemctl list-unit-files dfld-connectors.service &>/dev/null; then
         systemctl start dfld-connectors.service 2>&1
     else
         cd "$CONNECTORS_DIR" && docker compose \
@@ -454,20 +470,37 @@ action_reset_tsdb() {
 
     # Ausfuehrung — Output sammeln und am Ende anzeigen
     local log=""
-    log+="$(date -Is) Stoppe schreibende Container...\n"
-    log+="$(cd "$CONNECTORS_DIR" && docker compose --env-file "$CONNECTORS_DIR/dfld_user.env" --env-file "$CONNECTORS_DIR/docker-compose.env" stop mqtt2tsdb tsdb2http tsdb2osm tsdb2ftp 2>&1)\n"
-    log+="$(date -Is) Loesche InfluxDB-Measurements...\n"
-    log+="$(docker exec influxdb influx -database dfld -execute 'DROP MEASUREMENT spl' 2>&1)\n"
-    log+="$(docker exec influxdb influx -database dfld -execute 'DROP MEASUREMENT flyover' 2>&1)\n"
-    log+="$(date -Is) Loesche tsdb2http State-File...\n"
-    log+="$(rm -fv "$TSDB2HTTP_STATE" 2>&1)\n"
-    if ! freeze_active; then
-        log+="$(date -Is) Starte schreibende Container neu...\n"
-        log+="$(cd "$CONNECTORS_DIR" && docker compose --env-file "$CONNECTORS_DIR/dfld_user.env" --env-file "$CONNECTORS_DIR/docker-compose.env" start mqtt2tsdb tsdb2http tsdb2osm tsdb2ftp 2>&1)\n"
+    if [[ "$DFLD_MODE" == "nano" ]]; then
+        local nano_writers="dfld-mqtt2tsdb.service dfld-tsdb2http.service dfld-tsdb2osm.service dfld-tsdb2ftp.service"
+        log+="$(date -Is) Stoppe schreibende Connectoren...\n"
+        log+="$(systemctl stop $nano_writers 2>&1)\n"
+        log+="$(date -Is) Leere SQLite-Datenbank (dfld.tsdb reset)...\n"
+        log+="$(cd "$NANO_APP_DIR" && "$NANO_VENV_PY" -m dfld.tsdb --backend sqlite --path "$NANO_DB" reset --confirm 2>&1)\n"
+        log+="$(date -Is) Loesche tsdb2http State-File...\n"
+        log+="$(rm -fv "$TSDB2HTTP_STATE" 2>&1)\n"
+        if ! freeze_active; then
+            log+="$(date -Is) Starte schreibende Connectoren neu...\n"
+            log+="$(systemctl start $nano_writers 2>&1)\n"
+        else
+            log+="(Freeze aktiv — Connectoren werden NICHT automatisch gestartet)\n"
+        fi
+        log+="$(date -Is) TSDB-Reset abgeschlossen."
     else
-        log+="(Freeze aktiv — Container werden NICHT automatisch gestartet)\n"
+        log+="$(date -Is) Stoppe schreibende Container...\n"
+        log+="$(cd "$CONNECTORS_DIR" && docker compose --env-file "$CONNECTORS_DIR/dfld_user.env" --env-file "$CONNECTORS_DIR/docker-compose.env" stop mqtt2tsdb tsdb2http tsdb2osm tsdb2ftp 2>&1)\n"
+        log+="$(date -Is) Loesche InfluxDB-Measurements...\n"
+        log+="$(docker exec influxdb influx -database dfld -execute 'DROP MEASUREMENT spl' 2>&1)\n"
+        log+="$(docker exec influxdb influx -database dfld -execute 'DROP MEASUREMENT flyover' 2>&1)\n"
+        log+="$(date -Is) Loesche tsdb2http State-File...\n"
+        log+="$(rm -fv "$TSDB2HTTP_STATE" 2>&1)\n"
+        if ! freeze_active; then
+            log+="$(date -Is) Starte schreibende Container neu...\n"
+            log+="$(cd "$CONNECTORS_DIR" && docker compose --env-file "$CONNECTORS_DIR/dfld_user.env" --env-file "$CONNECTORS_DIR/docker-compose.env" start mqtt2tsdb tsdb2http tsdb2osm tsdb2ftp 2>&1)\n"
+        else
+            log+="(Freeze aktiv — Container werden NICHT automatisch gestartet)\n"
+        fi
+        log+="$(date -Is) TSDB-Reset abgeschlossen."
     fi
-    log+="$(date -Is) TSDB-Reset abgeschlossen."
 
     # whiptail --msgbox stuff. echo -e for newlines.
     whiptail --backtitle "$BACKTITLE" --title "TSDB-Reset abgeschlossen" \
@@ -605,6 +638,24 @@ save_yaml() {
     whiptail --backtitle "$BACKTITLE" --msgbox "Gespeichert nach $OUT\n\n$(cat "$OUT")" 22 78
 }
 
+# Speichern und Reboot. Die meisten dfld.yml-Aenderungen greifen auch ohne
+# Reboot (path-Watcher restartet das Target); fuer Hardware-/Boot-Parameter
+# ist Reboot der saubere Weg.
+reboot_pi() {
+    if ! $ON_PI; then
+        whiptail --backtitle "$BACKTITLE" --msgbox \
+            "Reboot nur direkt auf dem Pi moeglich." 8 60
+        return
+    fi
+    if ! whiptail --backtitle "$BACKTITLE" --yesno \
+            "Konfiguration speichern und Pi neustarten?" 8 60; then
+        return
+    fi
+    save_yaml
+    clear  # whiptail-Bildschirm raeumen, bevor die Verbindung abreisst
+    sudo systemctl reboot
+}
+
 # === Hauptmenü ===
 # ESC (rc=255) wird als no-op behandelt -> bleibt im Hauptmenü.
 # Cancel-Button "Beenden" (rc=1) ist der explizite Exit ohne Speichern.
@@ -626,7 +677,7 @@ main_menu() {
         if choice=$(whiptail --backtitle "$BACKTITLE" --title "Hauptmenü" \
                 --cancel-button "Beenden" --ok-button "Auswählen" \
                 --default-item "$choice" \
-                --menu "Konfigurations-Bereich auswählen:" 17 78 9 \
+                --menu "Konfigurations-Bereich auswählen:" 18 78 10 \
                 "1" "DFLD Station             (ID, Name, Geo)" \
                 "2" "DFLD Legacy              (Server, Auth)" \
                 "3" "Live-Stream              $(disp "$DFLD_LIVE_ENABLED" 10)" \
@@ -635,6 +686,7 @@ main_menu() {
                 "6" "OpenSenseMap             (optional)" \
                 "W" "$wartung_label" \
                 "S" "Speichern und Beenden" \
+                "R" "Speichern und Reboot" \
                 3>&1 1>&2 2>&3); then
             rc=0
         else
@@ -653,6 +705,7 @@ main_menu() {
             6) submenu_osm ;;
             W) submenu_wartung ;;
             S) if _ro_check; then :; else save_yaml; break; fi ;;
+            R) if _ro_check; then :; else reboot_pi; fi ;;
         esac
     done
 }

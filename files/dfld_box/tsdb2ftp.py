@@ -10,19 +10,25 @@ import datetime
 
 import pytz
 
-from influxdb import InfluxDBClient
+from dfld.tsdb import connect, to_ns
 from dfld.util import calc_crc, deobfuscate_string
 
-level = os.environ['LOG_LEVEL'].upper() if 'LOG_LEVEL' in os.environ else logging.INFO 
+level = os.environ['LOG_LEVEL'].upper() if 'LOG_LEVEL' in os.environ else logging.INFO
 logging.basicConfig(format='%(asctime)s - %(levelname)s:%(message)s', level=level)
 
+# TSDB-Verbindungsdetails liest die dfld.tsdb-Lib selbst aus der Umgebung.
 missing_env = []
-for k in "INFLUXDB_SERVER INFLUXDB_USERNAME INFLUXDB_PASSWORD INFLUXDB_DATABASE INFLUXDB_MEASUREMENT DFLD_STATION DFLD_REGION DFLD_LEGACY DFLD_CKSUM TZ".split():
+for k in "DFLD_STATION DFLD_REGION DFLD_LEGACY DFLD_CKSUM TZ".split():
     if k not in os.environ:
         missing_env.append(k)
 if len(missing_env)>0:
     logging.error('following environment variables not set: %s', missing_env)
     sys.exit(1)
+
+
+def _ns_to_utc(ts_ns):
+    """int-ns -> UTC-aware datetime (vergleichbar mit den day_start-Grenzen)."""
+    return datetime.datetime.fromtimestamp(ts_ns / 1e9, tz=datetime.timezone.utc)
 
 
 def delta_t(t1_str, t2_datetime):
@@ -90,11 +96,11 @@ def adjust_dst(data, day_seconds, transition_hour):
     return result[:86400]
 
 
-def map_one_day(start_date, res, full_transfer, day_seconds=86400, transition_hour=None):
+def map_one_day(start_date, rows, full_transfer, day_seconds=86400, transition_hour=None):
     """
-    map one day of data from influxdb to a 1Hz data array
-    :param start_date: start date of the day
-    :param res: result from influxdb query
+    map one day of data to a 1Hz data array
+    :param start_date: start date of the day (UTC-aware datetime)
+    :param rows: list of dicts {'ts_ns', 'dB_A_avg'} from dfld.tsdb.read_range
     :param full_transfer: if True, transfer all data from yesterday
     :param day_seconds: actual number of seconds in the local day
     :param transition_hour: local hour of DST transition, or None
@@ -102,19 +108,19 @@ def map_one_day(start_date, res, full_transfer, day_seconds=86400, transition_ho
     """
 
     # check if result is empty
-    if len(res.raw['series']) == 0:
+    if not rows:
         logging.warning('no data found for date %s', start_date)
         return None
 
     # fill data array for one day
-    src = res.raw['series'][0]['values']
+    src = rows
     t0 = start_date
 
     if full_transfer:
         n_day = day_seconds
     else:
         # calculate the number of seconds from start date to last measurement
-        last_time = datetime.datetime.fromisoformat(src[-1][0])
+        last_time = _ns_to_utc(src[-1]['ts_ns'])
         n_day = int((last_time - t0).total_seconds()) + 1
 
     n_src = len(src)
@@ -124,8 +130,8 @@ def map_one_day(start_date, res, full_transfer, day_seconds=86400, transition_ho
     values = [0] * n_src
     data = [0] * day_seconds
     for idx, v in enumerate(src):
-        times[idx] = datetime.datetime.fromisoformat(v[0])
-        val = round(v[1])
+        times[idx] = _ns_to_utc(v['ts_ns'])
+        val = round(v.get('dB_A_avg') or 0)
         val = min(val, 255)
         val = max(val, 0)
         values[idx] = int(val)
@@ -148,7 +154,7 @@ def map_one_day(start_date, res, full_transfer, day_seconds=86400, transition_ho
 
 def get_data(target_dt, full_day):
     """
-    get one day of data from influxdb v1
+    get one day of data from the tsdb (InfluxDB or SQLite)
     :param target_dt: datetime whose date identifies the day to query
     :param full_day: True for a completed past day (fill full 86400 entries);
                      False for today's partial (fill up to last measurement)
@@ -156,29 +162,11 @@ def get_data(target_dt, full_day):
              query_ok is False only on connection/query failure (transient —
              caller should retry). An empty result for the queried day
              returns (None, True) so the caller can distinguish "day has no
-             data" from "influx unreachable".
+             data" from "tsdb unreachable".
     """
 
     date_str = target_dt.strftime('%Y-%m-%d')
-
-    try:
-        # create connection to influxdb v1
-        logging.info('connecting to influx database (%s)...', os.environ["INFLUXDB_SERVER"])
-        influxdb_server = os.environ["INFLUXDB_SERVER"].split(':')
-        client = InfluxDBClient(
-            host=influxdb_server[0],
-            port=influxdb_server[1],
-            username=os.environ["INFLUXDB_USERNAME"],
-            password=os.environ["INFLUXDB_PASSWORD"]
-        )
-        logging.debug('client=%s', client)
-        client.switch_database(os.environ["INFLUXDB_DATABASE"])
-        logging.debug('switched to database "%s"', os.environ["INFLUXDB_DATABASE"])
-    except Exception as e:
-        logging.error('failed to connect to influxdb: %s', e)
-        return None, False
-
-    measurement = os.environ["INFLUXDB_MEASUREMENT"]
+    measurement = os.environ.get('INFLUXDB_MEASUREMENT', 'spl')
 
     # calculate local day boundaries (handles DST transitions correctly)
     tz = os.environ['TZ']
@@ -194,22 +182,31 @@ def get_data(target_dt, full_day):
     if transition_hour is not None:
         logging.info('DST transition at local hour %d (offset change: %+ds)', transition_hour, offset_delta)
 
-    # read one day of data from influxdb v1
-    # use next day's midnight as boundary instead of +86400s
-    # so DST transition days (23h or 25h) are queried correctly
-    next_date_str = next_day.strftime('%Y-%m-%d')
-    query = (f"SELECT dB_A_avg FROM {measurement} WHERE "
-             f"time >= ('{date_str}' -     1s) AND "
-             f"time <  '{next_date_str}' "
-             f"tz('{tz}')")
-    logging.debug('SQL query: %s', query)
-    result = client.query(query)
-    if len(result.raw["series"]) == 0:
+    # read one day of data; query the local-day window via the precomputed
+    # UTC boundaries (1s lead-in like the old InfluxQL `('date' - 1s)`).
+    # next_day_start as the upper bound keeps 23h/25h DST days correct.
+    try:
+        tsdb = connect()
+    except Exception as e:
+        logging.error('failed to connect to tsdb: %s', e)
+        return None, False
+    try:
+        rows = tsdb.read_range(
+            measurement, ['dB_A_avg'],
+            to_ns(day_start - datetime.timedelta(seconds=1)),
+            to_ns(next_day_start))
+    except Exception as e:
+        logging.error('tsdb query failed: %s', e)
+        return None, False
+    finally:
+        tsdb.close()
+
+    if not rows:
         logging.warning('no data found for date %s', date_str)
         return None, True
-    logging.debug('number of points in result: %s', len(result.raw["series"][0]["values"]))
+    logging.debug('number of points in result: %s', len(rows))
 
-    data = map_one_day(day_start, result, full_day, day_seconds, transition_hour)
+    data = map_one_day(day_start, rows, full_day, day_seconds, transition_hour)
     bb = None
     if data:
         bb = bytearray(data)

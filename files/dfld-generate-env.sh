@@ -41,7 +41,15 @@ if [ ! -f "$TARGET" ] || [ "$SOURCE" -nt "$TARGET" ]; then
         echo "ERROR: Failed to generate environment file" >&2
         exit 2
     fi
-    
+
+    # Derived: DFLD_STATION_ID = DFLD_REGION-DFLD_STATION. systemd
+    # `Environment=` kann keine Shell-Substitution; nano-Units lesen den
+    # Wert via EnvironmentFile, daher hier synthetisieren — bei jedem
+    # dfld.yml-Reload frisch.
+    REGION=$(grep '^DFLD_REGION=' "$TARGET" | head -1 | cut -d= -f2-)
+    STATION=$(grep '^DFLD_STATION=' "$TARGET" | head -1 | cut -d= -f2-)
+    echo "DFLD_STATION_ID=${REGION}-${STATION}" >> "$TARGET"
+
     # Set ownership and permissions
     if ! chown "$OWNERSHIP" "$TARGET"; then
         echo "ERROR: Failed to set ownership on $TARGET" >&2

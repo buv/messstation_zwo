@@ -343,7 +343,7 @@ systemctl status dfld-*
 ```bash
 cd messstation_zwo
 git pull
-./install_messstation.sh --mode [full|mini] [IP]
+./install_messstation.sh --mode [full|mini|nano] [IP]
 ```
 
 ### Backup

@@ -285,6 +285,10 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "2":
 			m.current = screenContainers
 			return m, nil
+		case "3", "l":
+			m.current = screenLogPicker
+			m.logPickerSel = 0
+			return m, nil
 		case "4":
 			m.current = screenSpl
 			return m, nil

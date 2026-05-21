@@ -1,0 +1,29 @@
+[Unit]
+Description=DFLD nano connector {{ item.name }}
+After=mosquitto.service network-online.target dfld-nano-precheck.service
+Wants=network-online.target
+Requires=dfld-nano-precheck.service
+PartOf=dfld-nano.target
+
+[Service]
+Type=simple
+User={{ dfld_user }}
+Group={{ dfld_user }}
+# Connector-Name als Journal-Identifier — damit `journalctl -u 'dfld-*'`
+# je Zeile zeigt, von welchem Connector sie stammt (statt "python3").
+SyslogIdentifier={{ item.name }}
+WorkingDirectory={{ nano_app }}
+# Reihenfolge: dfld_native.env (statisch) zuerst, dfld_user.env (aus
+# dfld.yml) danach — spaetere Datei gewinnt. version.env optional ("-").
+EnvironmentFile={{ nano_envdir }}/dfld_native.env
+EnvironmentFile={{ nano_envdir }}/dfld_user.env
+EnvironmentFile=-{{ dfld_dir }}/version.env
+{% for k, v in item.environment.items() %}
+Environment="{{ k }}={{ v }}"
+{% endfor %}
+ExecStart={{ nano_venv }}/bin/python {{ nano_app }}/{{ item.script }}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=dfld-nano.target

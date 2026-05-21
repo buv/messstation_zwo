@@ -31,6 +31,84 @@ const (
 	pathFreezeMarker   = "/boot/firmware/dfld-freeze"
 )
 
+// === Deployment-Modus (nano vs. Container) ===
+
+const (
+	pathDeployMode = "/opt/dfld/deployment-mode"
+	nanoPython     = "/opt/dfld/venv/bin/python"
+	nanoAppDir     = "/opt/dfld/app"
+	nanoDBPath     = "/opt/dfld/data/dfld.sqlite"
+)
+
+// deployMode ist "nano" oder "container" (mini/full). Im nano-Modus laufen
+// mosquitto und die Connectoren als native systemd-Services, die Persistenz
+// ist SQLite — kein Docker, kein InfluxDB.
+var deployMode = detectMode()
+
+func detectMode() string {
+	b, err := os.ReadFile(pathDeployMode)
+	if err == nil && strings.TrimSpace(string(b)) == "nano" {
+		return "nano"
+	}
+	return "container"
+}
+
+func isNano() bool { return deployMode == "nano" }
+
+// nano-Service-Listen. Die Connectoren laufen als dfld-<name>.service,
+// der Broker als mosquitto.service.
+var (
+	NanoInfra      = []string{"mosquitto"}
+	NanoConnectors = []string{
+		"sensor2mqtt", "mqtt2tsdb", "mqtt2liveview", "mqtt2mqtt",
+		"tsdb2http", "tsdb2ftp", "tsdb2osm",
+	}
+)
+
+// nanoUnit bildet einen Status-Namen auf den systemd-Unit-Namen ab.
+func nanoUnit(name string) string {
+	if name == "mosquitto" {
+		return "mosquitto.service"
+	}
+	return "dfld-" + name + ".service"
+}
+
+// nanoNameFromUnit ist die Umkehrung — Unit-Id → Status-Name.
+func nanoNameFromUnit(id string) string {
+	s := strings.TrimSuffix(id, ".service")
+	if s == "mosquitto" {
+		return "mosquitto"
+	}
+	return strings.TrimPrefix(s, "dfld-")
+}
+
+// tsdbStatus spiegelt die JSON-Ausgabe von `python -m dfld.tsdb status`.
+type tsdbStatus struct {
+	Ping     bool   `json:"ping"`
+	Spl1m    int    `json:"spl_1m"`
+	Spl5m    int    `json:"spl_5m"`
+	Spl1h    int    `json:"spl_1h"`
+	NewestTS string `json:"newest_ts"`
+}
+
+// nanoStatus cached das Ergebnis EINES tsdb-status-CLI-Aufrufs pro Refresh
+// (in collectSnapshot gesetzt, bevor die Probe-Goroutinen starten) — damit
+// nicht jede Connector-Zeile einen eigenen Python-Prozess spawnt.
+var nanoStatus tsdbStatus
+
+// tsdbStatusJSON ruft die Persistenz-Lib-CLI auf und parst den Snapshot.
+func tsdbStatusJSON() tsdbStatus {
+	st := tsdbStatus{Spl1m: -1, Spl5m: -1, Spl1h: -1}
+	out, err := runIn(nanoAppDir, 15*time.Second, nanoPython,
+		"-m", "dfld.tsdb", "--backend", "sqlite", "--path", nanoDBPath,
+		"status", "--json")
+	if err != nil || out == "" {
+		return st
+	}
+	_ = json.Unmarshal([]byte(out), &st)
+	return st
+}
+
 // === Konfig (dfld.yml) ===
 
 type DfldConfig struct {
@@ -110,6 +188,33 @@ func run(timeout time.Duration, name string, args ...string) (string, error) {
 	cmd.Stdout = &out
 	err := cmd.Run()
 	return strings.TrimSpace(out.String()), err
+}
+
+// runIn ist wie run, setzt aber das Arbeitsverzeichnis — noetig fuer
+// `python -m dfld.tsdb`, das das dfld-Paket aus /opt/dfld/app importiert.
+func runIn(dir string, timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	err := cmd.Run()
+	return strings.TrimSpace(out.String()), err
+}
+
+// uptimeSeconds liest die System-Uptime aus /proc/uptime (Sekunden).
+func uptimeSeconds() float64 {
+	b, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 0
+	}
+	v, _ := strconv.ParseFloat(f[0], 64)
+	return v
 }
 
 // === System-Infos ===
@@ -478,6 +583,81 @@ func batchInspect(names []string) map[string]ContainerInspect {
 	return m
 }
 
+// systemdInspect ist das nano-Pendant zu batchInspect: ein einziger
+// `systemctl show`-Aufruf fuer alle Connector-Units, ergebnis-kompatibel
+// zum docker-inspect-Pfad (Status/StartedAt/RestartCount).
+func systemdInspect(names []string) map[string]ContainerInspect {
+	units := make([]string, len(names))
+	for i, n := range names {
+		units[i] = nanoUnit(n)
+	}
+	args := append([]string{"show", "--no-pager",
+		"--property=Id,LoadState,ActiveState,ExecMainStartTimestampMonotonic,NRestarts"},
+		units...)
+	out, err := run(10*time.Second, "systemctl", args...)
+	if err != nil && out == "" {
+		return nil
+	}
+	upNow := uptimeSeconds()
+	m := make(map[string]ContainerInspect, len(names))
+	// `systemctl show` trennt die Unit-Bloecke durch eine Leerzeile.
+	for _, block := range strings.Split(out, "\n\n") {
+		var id, load, active string
+		var startMono uint64
+		var nrestarts int
+		for _, line := range strings.Split(block, "\n") {
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "Id":
+				id = v
+			case "LoadState":
+				load = v
+			case "ActiveState":
+				active = v
+			case "ExecMainStartTimestampMonotonic":
+				startMono, _ = strconv.ParseUint(v, 10, 64)
+			case "NRestarts":
+				nrestarts, _ = strconv.Atoi(v)
+			}
+		}
+		name := nanoNameFromUnit(id)
+		if name == "" {
+			continue
+		}
+		status := "missing"
+		if load == "loaded" {
+			switch active {
+			case "active":
+				status = "running"
+			case "activating", "reloading":
+				status = "restarting"
+			case "failed", "inactive", "deactivating":
+				status = "exited"
+			}
+		}
+		// Monotonic-Startzeit (us seit Boot) → synthetischer RFC3339-
+		// StartedAt, sodass inspectUptime unveraendert greift. Vermeidet
+		// das Parsen der zeitzonen-behafteten systemd-Klartext-Timestamps.
+		started := ""
+		if startMono > 0 && upNow > 0 {
+			ageSec := upNow - float64(startMono)/1e6
+			if ageSec >= 0 {
+				started = time.Now().Add(
+					-time.Duration(ageSec * float64(time.Second))).Format(time.RFC3339Nano)
+			}
+		}
+		m[name] = ContainerInspect{
+			Status:       status,
+			StartedAt:    started,
+			RestartCount: nrestarts,
+		}
+	}
+	return m
+}
+
 // inspectUptime formatiert StartedAt-RFC3339-String in "5m"/"3h"/"2d".
 func inspectUptime(startedAt string) string {
 	if startedAt == "" || strings.HasPrefix(startedAt, "0001") {
@@ -536,6 +716,16 @@ func disabledReason(name string, cfg DfldConfig) string {
 //      grafana/homepage/telegraf/ultrafeeder/adsb2mqtt/detect_flyover),
 //      ist "disabled" die ehrlichere Anzeige als "✗ down".
 func isDisabled(name string, cfg DfldConfig) bool {
+	if isNano() {
+		// nano: mosquitto ist immer da; ein Connector gilt als enabled,
+		// wenn seine systemd-Unit-Datei existiert (deploy_native legt nur
+		// die per dfld.yml aktivierten Connectoren an).
+		if name == "mosquitto" {
+			return false
+		}
+		_, err := os.Stat("/etc/systemd/system/" + nanoUnit(name))
+		return err != nil
+	}
 	switch name {
 	case "tsdb2osm":
 		if cfg.OsmAPIKey == "" {
@@ -600,7 +790,58 @@ func healthGlyph(s ContainerStatus) string {
 
 // === Datenfluss pro Container ===
 
+// nanoFlowFor liefert die Datenfluss-Zeile im nano-Modus. Kein InfluxDB,
+// kein `docker logs` — Counts kommen aus dem nanoStatus-Cache (ein
+// tsdb-CLI-Aufruf pro Refresh), Aktivitaet aus journalctl bzw. dem
+// MQTT-Live-Stream.
+func nanoFlowFor(name string) string {
+	switch name {
+	case "mosquitto":
+		r := brokerPublishPerMin()
+		if r < 0 {
+			return "rate: stale"
+		}
+		return fmt.Sprintf("publish: %.0f msg/min", r)
+	case "sensor2mqtt":
+		live := topicCounter.CountWindow("dfld/sensors/noise/spl", 5*time.Second)
+		return fmt.Sprintf("spl: %d msgs/5s (live)", live)
+	case "mqtt2tsdb":
+		if nanoStatus.Spl1m < 0 {
+			return "spl/1m: — (probe error)"
+		}
+		return fmt.Sprintf("spl/1m: %d (sqlite)", nanoStatus.Spl1m)
+	case "mqtt2liveview":
+		live := topicCounter.CountWindow("dfld/sensors/noise/spl/#", 5*time.Second)
+		return fmt.Sprintf("in: %d msgs/5s (live)", live)
+	case "mqtt2mqtt":
+		if t, ok := lastLogMatch("mqtt2mqtt", "forwarded="); ok {
+			return "last stats " + humanDur(time.Since(t)) + " ago"
+		}
+		return "—"
+	case "tsdb2http":
+		st, err := os.Stat(pathTsdb2httpState)
+		if err != nil {
+			return "kein State-File"
+		}
+		return "last-tx " + humanDur(time.Since(st.ModTime())) + " ago"
+	case "tsdb2ftp":
+		if t, ok := lastLogMatch("tsdb2ftp", "transfering.*via ftp"); ok {
+			return "last-tx " + humanDur(time.Since(t)) + " ago"
+		}
+		return "last-tx —"
+	case "tsdb2osm":
+		if t, ok := lastLogMatch("tsdb2osm", "Successfully sent value"); ok {
+			return "last-tx " + humanDur(time.Since(t)) + " ago"
+		}
+		return "last-tx —"
+	}
+	return "—"
+}
+
 func flowFor(name string) string {
+	if isNano() {
+		return nanoFlowFor(name)
+	}
 	switch name {
 	case "mqtt":
 		r := brokerPublishPerMin()
@@ -980,27 +1221,38 @@ func collectSnapshot() Snapshot {
 		// gesetzt — validateConfig() ist heute ~16s langsam (dfld-config.sh
 		// yq-Schleife), darf den Critical-Path nicht blockieren.
 	}
-	snap.Infra = make([]ContainerStatus, len(InfraContainers))
-	snap.Conn = make([]ContainerStatus, len(ConnContainers))
+	// Service-Listen je Modus: Container = docker-inspect, nano = systemctl.
+	infraNames, connNames := InfraContainers, ConnContainers
+	if isNano() {
+		infraNames, connNames = NanoInfra, NanoConnectors
+		// Genau EIN tsdb-CLI-Aufruf pro Refresh — vor den Probe-Goroutinen,
+		// die den Wert ueber den nanoStatus-Cache lesen.
+		nanoStatus = tsdbStatusJSON()
+	}
+	snap.Infra = make([]ContainerStatus, len(infraNames))
+	snap.Conn = make([]ContainerStatus, len(connNames))
 
-	// Alle docker-inspect-Anfragen in EINEM Call buendeln — statt
-	// 16×3 = 48 parallelen docker-daemon-Subprozessen nur einer.
-	all := append([]string{}, InfraContainers...)
-	all = append(all, ConnContainers...)
-	inspect := batchInspect(all)
+	// Alle inspect-Anfragen in EINEM Call buendeln.
+	all := append([]string{}, infraNames...)
+	all = append(all, connNames...)
+	var inspect map[string]ContainerInspect
+	if isNano() {
+		inspect = systemdInspect(all)
+	} else {
+		inspect = batchInspect(all)
+	}
 
 	var wg sync.WaitGroup
 
-	// Container-flow-Probes parallel (docker logs grep, MQTT/influx
-	// samples). State/Uptime/Restart kommen aus dem batchInspect oben.
-	for i, name := range InfraContainers {
+	// Flow-Probes parallel. State/Uptime/Restart kommen aus dem inspect oben.
+	for i, name := range infraNames {
 		wg.Add(1)
 		go func(i int, n string) {
 			defer wg.Done()
 			snap.Infra[i] = collectContainer(n, cfg, inspect)
 		}(i, name)
 	}
-	for i, name := range ConnContainers {
+	for i, name := range connNames {
 		wg.Add(1)
 		go func(i int, n string) {
 			defer wg.Done()
@@ -1010,13 +1262,24 @@ func collectSnapshot() Snapshot {
 
 	// Overview-spezifische Probes parallel (jede goroutine schreibt
 	// auf ein eigenes Feld — kein Race).
-	wg.Add(6)
-	go func() { defer wg.Done(); snap.Spl1m = influxCount("spl", time.Minute) }()
-	go func() { defer wg.Done(); snap.BrokerPerMin = brokerPublishPerMin() }()
-	go func() { defer wg.Done(); snap.Spl5m = influxCount("spl", 5*time.Minute) }()
-	go func() { defer wg.Done(); snap.FlyH = influxCount("flyover", time.Hour) }()
-	go func() { defer wg.Done(); snap.ConfOK = validateConfig() }()
-	go func() { defer wg.Done(); snap.DiskOps, snap.DiskKB = diskWriteStats() }()
+	if isNano() {
+		// spl-Counts stehen schon im nanoStatus-Cache; nano hat kein ADS-B.
+		snap.Spl1m = nanoStatus.Spl1m
+		snap.Spl5m = nanoStatus.Spl5m
+		snap.FlyH = -1
+		wg.Add(3)
+		go func() { defer wg.Done(); snap.BrokerPerMin = brokerPublishPerMin() }()
+		go func() { defer wg.Done(); snap.ConfOK = validateConfig() }()
+		go func() { defer wg.Done(); snap.DiskOps, snap.DiskKB = diskWriteStats() }()
+	} else {
+		wg.Add(6)
+		go func() { defer wg.Done(); snap.Spl1m = influxCount("spl", time.Minute) }()
+		go func() { defer wg.Done(); snap.BrokerPerMin = brokerPublishPerMin() }()
+		go func() { defer wg.Done(); snap.Spl5m = influxCount("spl", 5*time.Minute) }()
+		go func() { defer wg.Done(); snap.FlyH = influxCount("flyover", time.Hour) }()
+		go func() { defer wg.Done(); snap.ConfOK = validateConfig() }()
+		go func() { defer wg.Done(); snap.DiskOps, snap.DiskKB = diskWriteStats() }()
+	}
 
 	wg.Wait()
 
@@ -1357,6 +1620,14 @@ func truncate(s string, maxLen int) string {
 // WICHTIG: 2>&1 inkludieren — die Python-Container loggen via stdlib-logging
 // auf STDERR (Python-Default). Ohne Redirect bekommen wir einen leeren Body.
 func containerLogs(name string, tail int) string {
+	if isNano() {
+		out, err := run(10*time.Second, "journalctl", "-u", nanoUnit(name),
+			"-n", strconv.Itoa(tail), "--no-pager", "-o", "short-iso")
+		if err != nil && out == "" {
+			return fmt.Sprintf("(Fehler beim Abruf: %v)", err)
+		}
+		return out
+	}
 	out, err := run(10*time.Second, "sh", "-c",
 		fmt.Sprintf("docker logs --tail %d --timestamps %s 2>&1", tail, name))
 	if err != nil && out == "" {
@@ -1371,6 +1642,23 @@ func containerLogs(name string, tail int) string {
 // (die nicht — wie tsdb2http — ein eigenes State-File pflegen).
 // 10s timeout: bei busy Pi koennen docker logs Aufrufe haengen.
 func lastLogMatch(container, pattern string) (time.Time, bool) {
+	if isNano() {
+		// short-unix: erstes Feld ist der UNIX-Zeitstempel "1747728000.123456".
+		// Robuster als short-iso — keine Zeitzonen-Format-Mehrdeutigkeit
+		// (+0200 vs +02:00), die das Go-Layout-Parsen brechen wuerde.
+		out, err := run(10*time.Second, "sh", "-c",
+			fmt.Sprintf("journalctl -u %s -n 500 --no-pager -o short-unix 2>/dev/null | grep -E %q | tail -1",
+				nanoUnit(container), pattern))
+		if err != nil || out == "" {
+			return time.Time{}, false
+		}
+		fields := strings.SplitN(strings.TrimSpace(out), " ", 2)
+		sec, perr := strconv.ParseFloat(fields[0], 64)
+		if perr != nil {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(sec), 0), true
+	}
 	out, err := run(10*time.Second, "sh", "-c",
 		fmt.Sprintf("docker logs --tail 500 --timestamps %s 2>&1 | grep -E %q | tail -1",
 			container, pattern))

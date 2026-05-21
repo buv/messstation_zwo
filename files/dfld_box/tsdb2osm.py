@@ -6,9 +6,9 @@ This script reads data from InfluxDB, aggregates it over a configurable interval
 and sends it to the openSenseMap API via HTTP POST.
 
 Environment Variables:
-    INFLUXDB_SERVER: InfluxDB server address (format: host:port)
-    INFLUXDB_USERNAME: InfluxDB username
-    INFLUXDB_PASSWORD: InfluxDB password
+    TSDB_BACKEND: persistence backend (influxdb|sqlite); the dfld.tsdb lib
+                  reads the backend-specific connection details itself
+                  (INFLUXDB_* for influxdb, TSDB_PATH for sqlite)
     OSM_STATION_ID: 12 byte hex ID of the openSenseMap station/account
     OSM_SENSORS: Comma-separated list of sensor configurations
                  Format: sensor_id:db_name:measurement:column_name:aggr_mode,...
@@ -32,17 +32,16 @@ from typing import List, Dict, Optional, Tuple
 
 import pytz
 import requests
-from influxdb import InfluxDBClient
+
+from dfld.tsdb import connect, to_ns
 
 # Configure logging
 level = os.environ.get('LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(format='%(asctime)s - %(levelname)s:%(message)s', level=level)
 
-# Required environment variables
+# Required environment variables. TSDB connection details (InfluxDB host or
+# SQLite path) are read by the dfld.tsdb lib itself.
 REQUIRED_ENV_VARS = [
-    'INFLUXDB_SERVER',
-    'INFLUXDB_USERNAME',
-    'INFLUXDB_PASSWORD',
     'OSM_STATION_ID',
     'OSM_SENSORS',
     'OSM_API_KEY'
@@ -106,32 +105,6 @@ def parse_sensor_config(sensor_config_str: str) -> List[Dict[str, str]]:
     return sensors
 
 
-def get_influxdb_client(database: str) -> Optional[InfluxDBClient]:
-    """
-    Create and return an InfluxDB client connected to the specified database.
-    
-    Args:
-        database: Database name to connect to
-    
-    Returns:
-        InfluxDBClient instance or None on error
-    """
-    try:
-        influxdb_server = os.environ['INFLUXDB_SERVER'].split(':')
-        client = InfluxDBClient(
-            host=influxdb_server[0],
-            port=int(influxdb_server[1]),
-            username=os.environ['INFLUXDB_USERNAME'],
-            password=os.environ['INFLUXDB_PASSWORD']
-        )
-        client.switch_database(database)
-        logging.debug('Connected to InfluxDB database: %s', database)
-        return client
-    except Exception as e:
-        logging.error('Failed to connect to InfluxDB: %s', e)
-        return None
-
-
 def delogarithmize(value: float) -> float:
     """
     Convert logarithmic dB value to linear scale.
@@ -160,53 +133,43 @@ def logarithmize(value: float) -> float:
     return 10.0 * math.log10(value)
 
 
-def aggregate_data(sensor_config: Dict[str, str], interval_seconds: int) -> Optional[float]:
+def aggregate_data(tsdb, sensor_config: Dict[str, str], interval_seconds: int) -> Optional[float]:
     """
-    Query InfluxDB for data in the last interval and aggregate according to aggr_mode.
-    
+    Query the tsdb for data in the last interval and aggregate per aggr_mode.
+
+    The aggregation runs client-side here (delogarithmize → mean → logarithmize
+    for "log"), so it is backend-agnostic. The `database` field of the sensor
+    config is informational only — the dfld.tsdb lib uses the one configured
+    TSDB (DFLD OSM sensors read SPL from the `dfld` database).
+
     Args:
-        sensor_config: Dictionary with sensor_id, database, measurement, column, and aggr_mode
-        interval_seconds: Time interval in seconds to query
-    
+        tsdb: an open dfld.tsdb backend instance
+        sensor_config: dict with sensor_id, database, measurement, column, aggr_mode
+        interval_seconds: time interval in seconds to query
+
     Returns:
         Aggregated value or None on error
     """
-    client = get_influxdb_client(sensor_config['database'])
-    if not client:
-        return None
-    
     try:
-        # Query data from the last interval
         now = datetime.datetime.now(pytz.utc)
         start_time = now - datetime.timedelta(seconds=interval_seconds)
-        
-        # Build query using the specified measurement and column
+
         measurement = sensor_config['measurement']
         column = sensor_config['column']
         aggr_mode = sensor_config['aggr_mode']
-        
-        query = (f"SELECT {column} FROM {measurement} "
-                f"WHERE time >= '{start_time.isoformat()}' AND time <= '{now.isoformat()}'")
-        logging.debug('Query: %s', query)
-        
-        result = client.query(query)
-        
-        # Extract values from query result
-        values = []
-        if result and len(result.raw.get('series', [])) > 0:
-            for series in result.raw['series']:
-                for point in series.get('values', []):
-                    if len(point) > 1 and point[1] is not None:
-                        values.append(float(point[1]))
-        
+
+        rows = tsdb.read_range(measurement, [column],
+                               to_ns(start_time), to_ns(now))
+        values = [float(r[column]) for r in rows if r.get(column) is not None]
+
         if not values:
-            logging.warning('No data found for sensor %s in last %d seconds (database: %s, measurement: %s, column: %s)',
-                          sensor_config['sensor_id'], interval_seconds, 
-                          sensor_config['database'], measurement, column)
+            logging.warning('No data found for sensor %s in last %d seconds (measurement: %s, column: %s)',
+                          sensor_config['sensor_id'], interval_seconds,
+                          measurement, column)
             return None
-        
+
         logging.debug('Found %d values for sensor %s (aggr_mode: %s)', len(values), sensor_config['sensor_id'], aggr_mode)
-        
+
         # Aggregate based on mode
         if aggr_mode == 'log':
             # Logarithmic aggregation: delogarithmize → mean → logarithmize
@@ -217,14 +180,12 @@ def aggregate_data(sensor_config: Dict[str, str], interval_seconds: int) -> Opti
             # Linear aggregation: simple arithmetic mean
             result_value = sum(values) / len(values)
         logging.debug(f"Aggregated value for sensor {sensor_config['sensor_id']}: {result_value:.2f} dB ({aggr_mode} mode, from {len(values)} samples)")
-        
+
         return result_value
-        
+
     except Exception as e:
         logging.error('Error aggregating data for sensor %s: %s', sensor_config['sensor_id'], e)
         return None
-    finally:
-        client.close()
 
 
 def send_to_opensensemap(station_id: str, sensor_id: str, value: float, api_key: str) -> bool:
@@ -276,27 +237,31 @@ def process_sensors():
     api_key = os.environ['OSM_API_KEY']
     
     sensor_configs = parse_sensor_config(os.environ['OSM_SENSORS'])
-    
+
     logging.debug('Processing %d sensor(s) with interval %d seconds', len(sensor_configs), OSM_INTERVAL)
-    
-    for sensor_config in sensor_configs:
-        try:
-            # Aggregate data from InfluxDB
-            aggregated_value = aggregate_data(sensor_config, OSM_INTERVAL)
-            
-            if aggregated_value is not None:
-                # Send to openSenseMap
-                send_to_opensensemap(
-                    station_id,
-                    sensor_config['sensor_id'],
-                    aggregated_value,
-                    api_key
-                )
-            else:
-                logging.warning('Skipping sensor %s - no data available', sensor_config['sensor_id'])
-                
-        except Exception as e:
-            logging.error('Error processing sensor %s: %s', sensor_config['sensor_id'], e)
+
+    tsdb = connect()
+    try:
+        for sensor_config in sensor_configs:
+            try:
+                # Aggregate data from the tsdb
+                aggregated_value = aggregate_data(tsdb, sensor_config, OSM_INTERVAL)
+
+                if aggregated_value is not None:
+                    # Send to openSenseMap
+                    send_to_opensensemap(
+                        station_id,
+                        sensor_config['sensor_id'],
+                        aggregated_value,
+                        api_key
+                    )
+                else:
+                    logging.warning('Skipping sensor %s - no data available', sensor_config['sensor_id'])
+
+            except Exception as e:
+                logging.error('Error processing sensor %s: %s', sensor_config['sensor_id'], e)
+    finally:
+        tsdb.close()
 
 
 def main():

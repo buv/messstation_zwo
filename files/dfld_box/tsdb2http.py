@@ -31,15 +31,15 @@ import time
 from datetime import datetime, timezone
 
 import requests
-from influxdb import InfluxDBClient
+
+from dfld.tsdb import connect, ns_to_iso_us, to_ns
 
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(format='%(asctime)s - %(levelname)s:%(message)s', level=LOG_LEVEL)
 
-REQUIRED_ENV = (
-    'INFLUXDB_SERVER INFLUXDB_USERNAME INFLUXDB_PASSWORD INFLUXDB_DATABASE '
-    'DFLD_REGION DFLD_STATION'
-).split()
+# TSDB-Verbindungsdetails (InfluxDB-Host bzw. SQLite-Pfad) liest die
+# dfld.tsdb-Lib selbst aus der Umgebung — hier nur die DFLD-Stations-IDs.
+REQUIRED_ENV = 'DFLD_REGION DFLD_STATION'.split()
 missing = [k for k in REQUIRED_ENV if k not in os.environ]
 if missing:
     logging.error('missing required environment variables: %s', missing)
@@ -47,7 +47,6 @@ if missing:
 
 INGEST_URL  = os.environ.get('DFLD_INGEST_URL', 'https://ingest.dfld.de').rstrip('/')
 STATION     = f"{int(os.environ['DFLD_REGION']):03d}-{int(os.environ['DFLD_STATION']):03d}"
-MEASUREMENT = os.environ.get('INFLUXDB_MEASUREMENT', 'spl')
 
 # Tier ableiten: bevorzugt neues DFLD_BACKFILL_INTERVAL, Fallback auf
 # Legacy DFLD_TX_TIER (live -> hourly mapping).
@@ -63,13 +62,14 @@ if not _interval:
     sys.exit(1)
 TIER = _interval
 
-# Container-internal paths. State volume is bind-mounted to host
-# /opt/dfld/tsdb2http/ so it survives container recreation.
-STATE_DIR   = pathlib.Path('/var/lib/tsdb2http')
+# State- und Cert-Pfade: Defaults sind die Container-Pfade (mini/full,
+# Volume-Mounts). Im nano-Modus zeigen die Env-Overrides auf die nativen
+# Pfade unter /opt/dfld/.
+STATE_DIR   = pathlib.Path(os.environ.get('TSDB2HTTP_STATE_DIR', '/var/lib/tsdb2http'))
 STATE_FILE  = STATE_DIR / 'last-tx.txt'
 BAD_DIR     = STATE_DIR / 'bad-batches'
-CERT_PATH   = '/certs/client-cert.pem'
-KEY_PATH    = '/certs/client-key.pem'
+CERT_PATH   = os.environ.get('DFLD_CLIENT_CERT', '/certs/client-cert.pem')
+KEY_PATH    = os.environ.get('DFLD_CLIENT_KEY', '/certs/client-key.pem')
 # Server-Cert von ingest.dfld.de ist Let's Encrypt → System-CA-Bundle
 # (requests/certifi). Die DFLD-interne ca-cert.pem ist NUR fuer das
 # Server-seitige Verifizieren der Pi-Client-Certs zustaendig, nicht
@@ -143,50 +143,26 @@ def write_state(ts_str):
     tmp.rename(STATE_FILE)
 
 
-def fetch_chunk(client, since_ts):
-    """Bis zu MAX_BATCH_ROWS Zeilen aus InfluxDB ab since_ts holen.
+def fetch_chunk(tsdb, since_ts):
+    """Bis zu MAX_BATCH_ROWS spl-Zeilen ab since_ts holen.
 
-    Filter `dB_A_avg > 0` weil mqtt2tsdb manchmal Punkte ohne Pegel
-    schreibt (z.B. nur ts oder Bad-Frame); Backend erwartet Number.
+    Den Filter `dB_A_avg > 0` (mqtt2tsdb schreibt manchmal Punkte ohne
+    Pegel — nur ts oder Bad-Frame; das Backend erwartet eine Zahl) erledigt
+    die Lib. Rueckgabe-dicts: ts_ns + dB_A_avg/min/max.
     """
-    query = (
-        f"SELECT dB_A_avg, dB_A_min, dB_A_max FROM {MEASUREMENT} "
-        f"WHERE time > '{since_ts}' AND dB_A_avg > 0 "
-        f"ORDER BY time ASC LIMIT {MAX_BATCH_ROWS}"
-    )
-    logging.debug('influx query: %s', query)
-    result = client.query(query)
-    if not result.raw.get('series'):
-        return []
-    series = result.raw['series'][0]
-    cols = series['columns']
-    return [dict(zip(cols, v)) for v in series['values']]
-
-
-def _ts_to_us_iso(t):
-    """Influx-ts (ISO mit ns) explizit auf μs truncaten — entspricht FORMAT_A.
-
-    Garantiert dass Backfill-Pfad denselben ts-String produziert wie Live-
-    Pfad (sensor2mqtt.iso_now_us liefert direkt μs). Verhindert off-by-1-μs
-    durch unterschiedliche Praezisions-Niveaus zwischen den Pfaden.
-    """
-    # Influx-Output: "2026-05-10T12:30:00.779682816Z" oder ".779682Z" oder
-    # auch "...:00Z" (ohne fractional). Erst Z trennen, dann fractional
-    # auf max 6 Stellen string-truncaten — kein Float, exakt.
-    base, _z, _ = t.partition('Z')
-    if '.' in base:
-        sec, frac = base.split('.', 1)
-        frac_us = (frac + '000000')[:6]   # rechtsseitig auffuellen, dann croppen
-        return f"{sec}.{frac_us}Z"
-    return f"{base}.000000Z"
+    return tsdb.read_spl_since(to_ns(since_ts), MAX_BATCH_ROWS)
 
 
 def build_jsonl(rows):
-    """Influx-Rows → NDJSON-bytes nach Wire-Format-Vertrag (FORMAT_A: ISO-μs)."""
+    """spl-Rows → NDJSON-bytes nach Wire-Format-Vertrag (FORMAT_A: ISO-μs).
+
+    ns_to_iso_us liefert direkt μs-Praezision — derselbe ts-String wie der
+    Live-Pfad (sensor2mqtt.iso_now_us), kein off-by-1-μs zwischen den Pfaden.
+    """
     lines = []
     for r in rows:
         rec = {
-            'ts':       _ts_to_us_iso(r['time']),
+            'ts':       ns_to_iso_us(r['ts_ns']),
             'dB_A_avg': r['dB_A_avg'],
             'dB_A_min': r.get('dB_A_min'),
             'dB_A_max': r.get('dB_A_max'),
@@ -230,15 +206,15 @@ def save_bad_batch(rows, response_body):
     logging.warning('bad batch logged to %s', out)
 
 
-def run_once(client):
+def run_once(tsdb):
     """Eine Backfill-Iteration. Returnt True wenn evtl. noch mehr zu holen ist."""
     since_ts = read_state()
-    rows = fetch_chunk(client, since_ts)
+    rows = fetch_chunk(tsdb, since_ts)
     if not rows:
         logging.info('nothing to send since %s', since_ts)
         return False
 
-    max_ts = rows[-1]['time']
+    max_ts = ns_to_iso_us(rows[-1]['ts_ns'])
     logging.info(
         'fetched %d rows from influx for station=%s window=(%s..%s]',
         len(rows), STATION, since_ts, max_ts,
@@ -300,19 +276,12 @@ def main():
     logging.info('startup delay %ds...', STARTUP_DELAY)
     time.sleep(STARTUP_DELAY)
 
-    influxdb_host, influxdb_port = os.environ['INFLUXDB_SERVER'].split(':')
+    tsdb = connect()
     while True:
         try:
-            client = InfluxDBClient(
-                host=influxdb_host,
-                port=int(influxdb_port),
-                username=os.environ['INFLUXDB_USERNAME'],
-                password=os.environ['INFLUXDB_PASSWORD'],
-            )
-            client.switch_database(os.environ['INFLUXDB_DATABASE'])
             # Catch-up-Loop: solange das vorige Batch das Limit ausgeschoepft
             # hat, sofort weiterarbeiten.
-            while run_once(client):
+            while run_once(tsdb):
                 pass
         except Exception as e:
             logging.error('iteration failed: %s', e, exc_info=(LOG_LEVEL == 'DEBUG'))

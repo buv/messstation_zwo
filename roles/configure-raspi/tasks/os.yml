@@ -24,6 +24,47 @@
       - mosquitto-clients
     state: present
 
+- name: Ensure ssh.service.d directory exists
+  become: true
+  ansible.builtin.file:
+    path: /etc/systemd/system/ssh.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Drop-in — regenerate SSH host keys on every sshd start
+  # Pi OS regenerate_ssh_host_keys.service hat ConditionFirstBoot=yes —
+  # auf einem aus einem Master geklonten Image hat das System schon einmal
+  # gebootet, also feuert die Service-Unit nicht mehr. Wurden bei der
+  # Master-Vorbereitung Hostkeys entfernt (fuer per-Klon-Eindeutigkeit),
+  # waere sshd auf dem Klon ohne Keys nicht startfaehig. Dieses Drop-in
+  # laesst sshd vor dem Start ssh-keygen -A laufen — idempotent, erzeugt
+  # nur fehlende Keys.
+  become: true
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ssh.service.d/regenerate-keys.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Service]
+      ExecStartPre=
+      ExecStartPre=/usr/bin/ssh-keygen -A
+      ExecStartPre=/usr/sbin/sshd -t
+
+- name: Ensure /var/log/journal has correct ownership for persistent journal
+  # Pi OS legt /var/log/journal/ teils mit Group systemd-coredump an —
+  # journald faellt dann auf volatiles Logging zurueck (kein persistentes
+  # Journal). Erwartet sind Group systemd-journal und setgid (Mode 02755).
+  become: true
+  ansible.builtin.file:
+    path: /var/log/journal
+    state: directory
+    owner: root
+    group: systemd-journal
+    mode: '02755'
+
 - name: Get /boot/firmware/cmdline.txt
   ansible.builtin.slurp:
     path: /boot/firmware/cmdline.txt

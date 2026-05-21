@@ -1,0 +1,72 @@
+---
+# Gemeinsame mTLS-Client-Cert-Extraktion — eine Quelle der Wahrheit fuer
+# alle Deployment-Modi. Eingebunden aus roles/deploy_container/tasks/mqtt.yml
+# (mini/full) und aus roles/deploy_native/ (nano).
+#
+# Ergebnis: ca-cert.pem / client-cert.pem / client-key.pem liegen direkt
+# in {{ dfld_dir }}/certs/ — genau dort, wo mqtt2mqtt und tsdb2http sie
+# erwarten.
+
+- name: Create certs folder for client certificates
+  ansible.builtin.file:
+    path: "{{ dfld_dir }}/certs"
+    owner: "{{ dfld_user_info.uid }}"
+    group: "{{ dfld_user_info.group }}"
+    state: directory
+    mode: '0755'
+
+- name: Check if client-certs.tgz exists in playbook directory
+  ansible.builtin.stat:
+    path: "{{ playbook_dir }}/client-certs.tgz"
+  register: client_certs_archive
+  delegate_to: localhost
+  become: false
+
+- name: Extract client certificates from the playbook directory
+  # Das tgz enthaelt historisch ein "mqtt-certs/"-Top-Verzeichnis, die
+  # Code-Pfade erwarten aber "certs/". --strip-components=1 entfernt das
+  # Prefix beim Entpacken — files landen direkt in {{ dfld_dir }}/certs/.
+  ansible.builtin.unarchive:
+    src: "{{ playbook_dir }}/client-certs.tgz"
+    dest: "{{ dfld_dir }}/certs"
+    owner: "{{ dfld_user_info.uid }}"
+    group: "{{ dfld_user_info.group }}"
+    mode: '0644'
+    remote_src: false
+    extra_opts: ['--strip-components=1']
+  when: client_certs_archive.stat.exists
+
+- name: Check if dfld-client-certs.tgz exists at /home/{{ dfld_user }} on the target
+  # Operator scp't das Archiv vor dem Ansible-Lauf auf die Pi — die Datei
+  # mit den privaten Schluesseln gehoert nicht ins Repo. Pflicht-Schritt
+  # fuer Stationen, die Daten an mqtt.dfld.de / ingest.dfld.de uebertragen.
+  ansible.builtin.stat:
+    path: "/home/{{ dfld_user }}/dfld-client-certs.tgz"
+  register: target_dfld_client_certs
+
+- name: Extract dfld-client-certs.tgz into {{ dfld_dir }}/certs
+  ansible.builtin.unarchive:
+    src: "/home/{{ dfld_user }}/dfld-client-certs.tgz"
+    dest: "{{ dfld_dir }}/certs"
+    owner: "{{ dfld_user_info.uid }}"
+    group: "{{ dfld_user_info.group }}"
+    remote_src: true
+    extra_opts: ['--strip-components=1']
+  when: target_dfld_client_certs.stat.exists
+
+- name: Set secure permissions for the private key
+  ansible.builtin.file:
+    path: "{{ dfld_dir }}/certs/client-key.pem"
+    mode: '0600'
+  when: client_certs_archive.stat.exists or target_dfld_client_certs.stat.exists
+
+- name: Migrate legacy {{ dfld_dir }}/mqtt-certs -> {{ dfld_dir }}/certs (one-shot)
+  # Pi-Bestand vor dem Umbenennen hatte das Verzeichnis als "mqtt-certs".
+  # Idempotent durch creates-Marker (laeuft nur wenn certs/ leer ist).
+  ansible.builtin.shell: |
+    if [ -d {{ dfld_dir }}/mqtt-certs ]; then
+      cp -a {{ dfld_dir }}/mqtt-certs/. {{ dfld_dir }}/certs/
+      rm -rf {{ dfld_dir }}/mqtt-certs
+    fi
+  args:
+    creates: "{{ dfld_dir }}/certs/client-cert.pem"
