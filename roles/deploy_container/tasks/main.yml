@@ -12,6 +12,14 @@
 - name: Capture version information
   ansible.builtin.include_tasks: capture_version.yml
 
+- name: Write deployment-mode marker
+  ansible.builtin.copy:
+    content: "{{ deployment_mode }}\n"
+    dest: /opt/dfld/deployment-mode
+    owner: root
+    group: root
+    mode: '0644'
+
 - name: Cap systemd-journald disk usage
   ansible.builtin.include_tasks: configure_journald.yml
 

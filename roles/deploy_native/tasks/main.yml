@@ -179,7 +179,7 @@
 
 - name: Create nano collection target
   # Wants/After auf dfld-nano-env.service: env-Generierung MUSS vor allen
-  # Connectoren laufen — sonst lesen die mit der leer.yml-Image-Variante.
+  # Connectoren laufen — sonst lesen die mit der unconfigured.yml-Image-Variante.
   ansible.builtin.copy:
     dest: /etc/systemd/system/dfld-nano.target
     content: |
