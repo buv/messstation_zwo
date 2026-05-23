@@ -21,6 +21,7 @@ export LC_ALL="${LC_ALL:-C.UTF-8}"
 # exit 0 wenn alle Pflichtfelder gueltig, exit 1 sonst + Stderr-Liste.
 # Wird von dfld-connectors.service ExecStartPre genutzt.
 VALIDATE_MODE=false
+ADMIN_MODE=false
 if [[ "${1:-}" == "validate" ]]; then
     VALIDATE_MODE=true
     # validate hat einen fixen Default-Pfad (Pi-internal). Optionales
@@ -28,6 +29,11 @@ if [[ "${1:-}" == "validate" ]]; then
     # Default haerter als die TUI-Detection, weil systemd ExecStartPre
     # nicht von writable-Boot-Partition abhaengen soll.
     export DFLD_CONFIG="${2:-/boot/firmware/dfld.yml}"
+fi
+if [[ "${1:-}" == "--admin" ]]; then
+    # Admin-Modus blendet das Wartungs-Menue ein (Freeze, TSDB-Reset,
+    # Master-Reset fuer Image-Erstellung). Normale User sehen es nicht.
+    ADMIN_MODE=true
 fi
 
 # Output-Pfad bestimmen:
@@ -335,7 +341,7 @@ station_id_disp() {
 # === Sub-Screens — Cancel-Button "Zurueck", ESC = Zurueck ===
 
 submenu_station() {
-    local choice=""
+    local choice="" max=5
     while true; do
         choice=$(whiptail --backtitle "$BACKTITLE" --title "DFLD Station" \
             --cancel-button "Zurueck" \
@@ -355,26 +361,28 @@ submenu_station() {
             4) edit_station_lat ;;
             5) edit_station_alt ;;
         esac
+        [[ $((10#$choice)) -ge $max ]] && return ; choice=$((10#$choice + 1))
     done
 }
 
 submenu_legacy() {
-    local choice=""
+    local choice="" max=3
     while true; do
         choice=$(whiptail --backtitle "$BACKTITLE" --title "DFLD Legacy" \
             --cancel-button "Zurueck" \
             --default-item "$choice" \
             --menu "DFLD-LiveView-Server und Auth-Geheimnisse:" 14 78 5 \
-            "1" "LiveView-Server     $(disp "$DFLD_LIVEVIEW" 30)" \
-            "2" "Cksum (Auth)        $(disp "$DFLD_CKSUM" 15)" \
+            "1" "Cksum (Auth)        $(disp "$DFLD_CKSUM" 15)" \
+            "2" "LiveView-Server     $(disp "$DFLD_LIVEVIEW" 30)" \
             "3" "Legacy (Auth)       $(disp "$DFLD_LEGACY" 30)" \
             3>&1 1>&2 2>&3) || return
         _ro_check && continue
         case $choice in
-            1) edit_dfld_liveview ;;
-            2) edit_dfld_cksum ;;
+            1) edit_dfld_cksum ;;
+            2) edit_dfld_liveview ;;
             3) edit_dfld_legacy ;;
         esac
+        [[ $((10#$choice)) -ge $max ]] && return ; choice=$((10#$choice + 1))
     done
 }
 
@@ -507,6 +515,81 @@ action_reset_tsdb() {
         --msgbox "$(echo -e "$log")" 22 78
 }
 
+# Station fuer Image-Erstellung vorbereiten:
+#  - Connectoren stoppen (einmalig — KEIN Freeze-Marker, damit der Klon
+#    nach erstem Boot wieder normal startet, sobald dfld-config-Save erfolgt)
+#  - TSDB-Mess-Daten loeschen (spl, flyover, tsdb2http-State)
+#  - systemd-Journal + bash-histories leeren
+#  - abgeleitete dfld_user.env leeren (wird vom dfld-nano-env.service beim
+#    naechsten Boot frisch generiert)
+# dfld.yml bleibt unangetastet — wird im Image eingebrannt und beim Klon-Boot
+# via dfld-config-TUI ueberschrieben.
+action_prepare_for_imaging() {
+    if ! whiptail --backtitle "$BACKTITLE" --yesno \
+"Station fuer Image-Erstellung vorbereiten:
+
+- Connectoren stoppen (einmalig, kein Freeze-Marker)
+- TSDB-Mess-Daten loeschen (spl, flyover, http-State)
+- systemd-Journals + bash-history leeren
+- abgeleitete dfld_user.env zuruecksetzen
+
+Stations-Konfig (dfld.yml) bleibt erhalten.
+
+Fortfahren?" 17 72 \
+            --yes-button "Weiter" --no-button "Abbruch" ; then
+        return 1
+    fi
+
+    local log=""
+    log+="$(date -Is) Stoppe Connectoren (oneshot, kein Freeze-Marker)...\n"
+    log+="$(connectors_stop)\n"
+
+    log+="$(date -Is) TSDB-Mess-Daten loeschen...\n"
+    if [[ "$DFLD_MODE" == "nano" ]]; then
+        log+="$(cd "$NANO_APP_DIR" && "$NANO_VENV_PY" -m dfld.tsdb --backend sqlite --path "$NANO_DB" reset --confirm 2>&1)\n"
+    else
+        log+="$(docker exec influxdb influx -database dfld -execute 'DROP MEASUREMENT spl' 2>&1)\n"
+        log+="$(docker exec influxdb influx -database dfld -execute 'DROP MEASUREMENT flyover' 2>&1)\n"
+    fi
+    log+="$(rm -fv "$TSDB2HTTP_STATE" 2>&1)\n"
+
+    log+="$(date -Is) Leere systemd-Journals...\n"
+    log+="$(journalctl --rotate 2>&1 ; journalctl --vacuum-time=1s 2>&1)\n"
+
+    log+="$(date -Is) Leere bash-histories...\n"
+    for f in /root/.bash_history /home/dfld/.bash_history ; do
+        if [[ -f "$f" ]]; then
+            : > "$f" && log+="  truncated $f\n"
+        fi
+    done
+
+    log+="$(date -Is) Reset dfld_user.env (Boot-Hook regeneriert)...\n"
+    if [[ -f /opt/dfld/connectors/dfld_user.env ]]; then
+        : > /opt/dfld/connectors/dfld_user.env && \
+            log+="  /opt/dfld/connectors/dfld_user.env geleert\n"
+    fi
+
+    # machine-id: 0 Bytes -> systemd-machine-id-setup generiert neue beim Boot.
+    # NIE rm, weil manche systemd-Generatoren die Existenz erwarten.
+    log+="$(date -Is) machine-id leeren (Boot-Hook regeneriert)...\n"
+    : > /etc/machine-id && log+="  /etc/machine-id geleert\n"
+    if [[ -f /var/lib/dbus/machine-id && ! -L /var/lib/dbus/machine-id ]]; then
+        : > /var/lib/dbus/machine-id && log+="  /var/lib/dbus/machine-id geleert\n"
+    fi
+
+    # SSH-Host-Keys: loeschen. Der ssh.service-Drop-in (ExecStartPre=ssh-keygen -A)
+    # generiert sie beim sshd-Start auf jedem Klon individuell neu.
+    log+="$(date -Is) SSH-Host-Keys loeschen (ssh.service-Drop-in regeneriert)...\n"
+    log+="$(rm -fv /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub 2>&1)\n"
+
+    log+="\nVorbereitung abgeschlossen.\n\nNaechster Schritt: S Speichern und Beenden -> Shutdown,\ndann SD ziehen und build-image.sh starten."
+
+    whiptail --backtitle "$BACKTITLE" --title "Station fuer Image-Erstellung vorbereitet" \
+        --msgbox "$(echo -e "$log")" 24 78
+
+    return 0
+}
+
 submenu_wartung() {
     if ! $ON_PI; then
         whiptail --msgbox "Wartungs-Aktionen sind nur direkt auf der Pi verfuegbar.\n\n(Aktueller Konfig-Pfad: $OUT)" 10 70
@@ -526,13 +609,15 @@ submenu_wartung() {
         choice=$(whiptail --backtitle "$BACKTITLE" --title "Wartung" \
             --cancel-button "Zurueck" \
             --default-item "$choice" \
-            --menu "Wartungs-Aktionen fuer SD-Klon-Workflow:" 13 76 3 \
+            --menu "Wartungs-Aktionen fuer SD-Klon-Workflow:" 14 78 4 \
             "1" "$freeze_label" \
-            "2" "TSDB zuruecksetzen   — loescht SPL-Daten der lokalen InfluxDB" \
+            "2" "TSDB zuruecksetzen   — loescht SPL-Daten der lokalen TSDB" \
+            "3" "Master-Reset         — Station fuer Image-Erstellung vorbereiten" \
             3>&1 1>&2 2>&3) || return
         case $choice in
             1) toggle_freeze ;;
             2) action_reset_tsdb ;;
+            3) action_prepare_for_imaging && return ;;
         esac
     done
 }
@@ -554,7 +639,7 @@ submenu_dnms() {
 }
 
 submenu_osm() {
-    local choice=""
+    local choice="" max=4
     while true; do
         choice=$(whiptail --backtitle "$BACKTITLE" --title "OpenSenseMap (optional)" \
             --cancel-button "Zurueck" \
@@ -572,11 +657,12 @@ submenu_osm() {
             3) edit_osm_api_key ;;
             4) edit_osm_interval ;;
         esac
+        [[ $((10#$choice)) -ge $max ]] && return ; choice=$((10#$choice + 1))
     done
 }
 
 submenu_bridge() {
-    local choice=""
+    local choice="" max=3
     while true; do
         choice=$(whiptail --backtitle "$BACKTITLE" --title "MQTT-Bridge (Transform, mTLS)" \
             --cancel-button "Zurueck" \
@@ -592,6 +678,7 @@ submenu_bridge() {
             2) edit_mqtt_rename ;;
             3) edit_mqtt_tls ;;
         esac
+        [[ $((10#$choice)) -ge $max ]] && return ; choice=$((10#$choice + 1))
     done
 }
 
@@ -638,22 +725,41 @@ save_yaml() {
     whiptail --backtitle "$BACKTITLE" --msgbox "Gespeichert nach $OUT\n\n$(cat "$OUT")" 22 78
 }
 
-# Speichern und Reboot. Die meisten dfld.yml-Aenderungen greifen auch ohne
-# Reboot (path-Watcher restartet das Target); fuer Hardware-/Boot-Parameter
-# ist Reboot der saubere Weg.
-reboot_pi() {
+# Folge-Aktion nach Speichern: Editor verlassen, Pi neustarten, oder Pi
+# herunterfahren. Off-Pi (auf dem Controller) gibt's nur "exit" — Reboot/
+# Shutdown betreffen nur die Station.
+post_save_action() {
     if ! $ON_PI; then
-        whiptail --backtitle "$BACKTITLE" --msgbox \
-            "Reboot nur direkt auf dem Pi moeglich." 8 60
+        echo "exit"
         return
     fi
-    if ! whiptail --backtitle "$BACKTITLE" --yesno \
-            "Konfiguration speichern und Pi neustarten?" 8 60; then
-        return
-    fi
-    save_yaml
-    clear  # whiptail-Bildschirm raeumen, bevor die Verbindung abreisst
-    sudo systemctl reboot
+    whiptail --backtitle "$BACKTITLE" --title "Konfiguration gespeichert" \
+        --notags \
+        --radiolist "Wie weiter?" 13 60 3 \
+        "exit"     "Beenden   (nur Editor verlassen)" ON \
+        "reboot"   "Reboot    (Pi neustarten)"        OFF \
+        "shutdown" "Shutdown  (Pi ausschalten)"       OFF \
+        3>&1 1>&2 2>&3
+}
+
+# Reboot/Shutdown sauber ausfuehren. Wichtig: zuerst whiptail-Alt-Screen
+# verlassen + Terminal hart zuruecksetzen, dann ein sichtbarer Text als
+# letzter Frame — der bleibt im SSH-Klient stehen, wenn die Verbindung
+# kappt (nicht der whiptail-Schirm). sleep 1 gibt dem Output Zeit, durch
+# die SSH-Verbindung zu fliessen.
+exec_post_save() {
+    local action="$1" cmd msg
+    case "$action" in
+        reboot)   cmd="reboot"   ; msg="Rebooting..." ;;
+        shutdown) cmd="poweroff" ; msg="Shutting down..." ;;
+        *) return ;;
+    esac
+    tput sgr0 2>/dev/null || true
+    tput rmcup 2>/dev/null || true
+    printf '\033c\033[2J\033[3J\033[H'
+    echo "$msg"
+    sleep 1
+    sudo systemctl "$cmd"
 }
 
 # === Hauptmenü ===
@@ -662,31 +768,36 @@ reboot_pi() {
 # Wichtig: if/else statt direkter command-substitution, weil unter
 # `set -e` ein non-zero Exit der Substitution das ganze Skript killen würde.
 main_menu() {
-    local choice="" rc wartung_label
+    local choice="" rc wartung_label args
     while true; do
         update_backtitle
-        if $ON_PI; then
-            if freeze_active; then
-                wartung_label="Wartung                  *** FREEZE AKTIV ***"
+        args=(
+            "1" "DFLD Station             (ID, Name, Geo)"
+            "2" "DFLD Legacy              (Server, Auth)"
+            "3" "Live-Stream              $(disp "$DFLD_LIVE_ENABLED" 10)"
+            "4" "DNMS-Mikrofon            (Mikrofontyp)"
+            "5" "MQTT-Bridge              (Transform, mTLS)"
+            "6" "OpenSenseMap             (optional)"
+        )
+        if $ADMIN_MODE; then
+            if $ON_PI; then
+                if freeze_active; then
+                    wartung_label="Wartung                  *** FREEZE AKTIV ***"
+                else
+                    wartung_label="Wartung                  (Freeze, TSDB-Reset)"
+                fi
             else
-                wartung_label="Wartung                  (Freeze, TSDB-Reset)"
+                wartung_label="Wartung                  (nur direkt auf Pi)"
             fi
-        else
-            wartung_label="Wartung                  (nur direkt auf Pi)"
+            args+=("W" "$wartung_label")
         fi
+        args+=("S" "Speichern und Beenden")
+        local count=$(( ${#args[@]} / 2 ))
         if choice=$(whiptail --backtitle "$BACKTITLE" --title "Hauptmenü" \
                 --cancel-button "Beenden" --ok-button "Auswählen" \
                 --default-item "$choice" \
-                --menu "Konfigurations-Bereich auswählen:" 18 78 10 \
-                "1" "DFLD Station             (ID, Name, Geo)" \
-                "2" "DFLD Legacy              (Server, Auth)" \
-                "3" "Live-Stream              $(disp "$DFLD_LIVE_ENABLED" 10)" \
-                "4" "DNMS-Mikrofon            (Mikrofontyp)" \
-                "5" "MQTT-Bridge              (Transform, mTLS)" \
-                "6" "OpenSenseMap             (optional)" \
-                "W" "$wartung_label" \
-                "S" "Speichern und Beenden" \
-                "R" "Speichern und Reboot" \
+                --menu "Konfigurations-Bereich auswählen:" $((count + 8)) 78 "$count" \
+                "${args[@]}" \
                 3>&1 1>&2 2>&3); then
             rc=0
         else
@@ -697,15 +808,19 @@ main_menu() {
             1)   break ;;      # Cancel-Button "Beenden" -> exit ohne speichern
         esac
         case $choice in
-            1) submenu_station ;;
-            2) submenu_legacy ;;
-            3) if _ro_check; then :; else edit_dfld_live; fi ;;
-            4) submenu_dnms ;;
-            5) submenu_bridge ;;
-            6) submenu_osm ;;
-            W) submenu_wartung ;;
-            S) if _ro_check; then :; else save_yaml; break; fi ;;
-            R) if _ro_check; then :; else reboot_pi; fi ;;
+            1) submenu_station ; choice="2" ;;
+            2) submenu_legacy ;  choice="3" ;;
+            3) if _ro_check; then :; else edit_dfld_live; fi ; choice="4" ;;
+            4) submenu_dnms ;    choice="5" ;;
+            5) submenu_bridge ;  choice="6" ;;
+            6) submenu_osm ;     choice=$( $ADMIN_MODE && echo W || echo S ) ;;
+            W) submenu_wartung ; choice="S" ;;
+            S) if _ro_check; then :; else
+                   save_yaml
+                   action=$(post_save_action) || action="exit"
+                   exec_post_save "$action"
+                   break
+               fi ;;
         esac
     done
 }
@@ -740,4 +855,6 @@ if $VALIDATE_MODE; then
     validate_main
 else
     main_menu
+    tput rmcup 2>/dev/null || true
+    printf '\033c\033[2J\033[H'
 fi
