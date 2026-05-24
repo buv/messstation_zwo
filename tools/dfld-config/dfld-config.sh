@@ -582,6 +582,13 @@ Fortfahren?" 17 72 \
     log+="$(date -Is) SSH-Host-Keys loeschen (ssh.service-Drop-in regeneriert)...\n"
     log+="$(rm -fv /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub 2>&1)\n"
 
+    # Netzwerk-Profile loeschen. dfld-network-config.service regeneriert
+    # sie beim Klon-Boot aus /boot/firmware/network-config (Pi Imager).
+    # Sonst wuerde der Klon WLAN-Profile des Build-Systems mitschleppen.
+    log+="$(date -Is) Netzwerk-Profile loeschen (dfld-network-config regeneriert)...\n"
+    log+="$(rm -fv /etc/netplan/50-network-config.yaml /etc/netplan/90-NM-*.yaml 2>&1)\n"
+    log+="$(rm -fv /etc/NetworkManager/system-connections/*.nmconnection 2>&1)\n"
+
     log+="\nVorbereitung abgeschlossen.\n\nNaechster Schritt: S Speichern und Beenden -> Shutdown,\ndann SD ziehen und build-image.sh starten."
 
     whiptail --backtitle "$BACKTITLE" --title "Station fuer Image-Erstellung vorbereitet" \

@@ -10,7 +10,14 @@
 
       [Service]
       Type=oneshot
-      ExecStart=/bin/bash -c 'test -f {{ conf_dir }}/network-config && rm -f /etc/netplan/90-NM-*.yaml && cp {{ conf_dir }}/network-config /etc/netplan/50-network-config.yaml && chmod 600 /etc/netplan/50-network-config.yaml && netplan apply'
+      # `netplan generate` statt `netplan apply` weil dieser Service VOR
+      # NetworkManager laeuft — apply versucht NM zu reloaden und scheitert
+      # mit FileNotFoundError unter /run/NetworkManager/. generate schreibt
+      # nur die NM-Profile nach /etc/NetworkManager/system-connections/;
+      # NM picks die beim eigenen Start auf.
+      # Auch alte netplan-NM-Profile entfernen, damit beim Klon nicht das
+      # WLAN-Profile vom Build-System mitgeschleppt wird.
+      ExecStart=/bin/bash -c 'test -f {{ conf_dir }}/network-config && rm -f /etc/netplan/90-NM-*.yaml /etc/NetworkManager/system-connections/netplan-*.nmconnection && cp {{ conf_dir }}/network-config /etc/netplan/50-network-config.yaml && chmod 600 /etc/netplan/50-network-config.yaml && netplan generate'
 
       [Install]
       WantedBy=multi-user.target
