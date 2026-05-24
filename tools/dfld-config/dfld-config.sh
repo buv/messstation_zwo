@@ -589,6 +589,12 @@ Fortfahren?" 17 72 \
     log+="$(rm -fv /etc/netplan/50-network-config.yaml /etc/netplan/90-NM-*.yaml 2>&1)\n"
     log+="$(rm -fv /etc/NetworkManager/system-connections/*.nmconnection 2>&1)\n"
 
+    # NetworkManager.state mit WirelessEnabled=false wuerde im Klon WLAN
+    # per Software ausschalten. Loeschen, NM regeneriert mit Default
+    # WirelessEnabled=true beim ersten sauberen Shutdown.
+    log+="$(date -Is) NM-state-File loeschen (sonst Klon mit WirelessEnabled=false)...\n"
+    log+="$(rm -fv /var/lib/NetworkManager/NetworkManager.state 2>&1)\n"
+
     log+="\nVorbereitung abgeschlossen.\n\nNaechster Schritt: S Speichern und Beenden -> Shutdown,\ndann SD ziehen und build-image.sh starten."
 
     whiptail --backtitle "$BACKTITLE" --title "Station fuer Image-Erstellung vorbereitet" \
