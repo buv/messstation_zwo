@@ -6,7 +6,7 @@
     content: |
       [Unit]
       Description=Apply network configuration from boot partition
-      Before=network.target
+      Before=NetworkManager.service network.target
 
       [Service]
       Type=oneshot
@@ -17,6 +17,11 @@
       # NM picks die beim eigenen Start auf.
       # Auch alte netplan-NM-Profile entfernen, damit beim Klon nicht das
       # WLAN-Profile vom Build-System mitgeschleppt wird.
+      # Plus: rfkill unblock VOR NM-Start, sonst startet NM mit
+      # rfkill=blocked (brcmfmac init-default beim Klon-First-Boot) und
+      # entscheidet endgueltig "WLAN disabled" — spaetere unblock-Aufrufe
+      # greifen nicht mehr.
+      ExecStart=/usr/sbin/rfkill unblock wifi
       ExecStart=/bin/bash -c 'test -f {{ conf_dir }}/network-config && rm -f /etc/netplan/90-NM-*.yaml /etc/NetworkManager/system-connections/netplan-*.nmconnection && cp {{ conf_dir }}/network-config /etc/netplan/50-network-config.yaml && chmod 600 /etc/netplan/50-network-config.yaml && netplan generate'
 
       [Install]
