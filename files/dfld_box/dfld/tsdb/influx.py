@@ -14,6 +14,13 @@ from . import Tsdb, ns_to_iso_us, to_ns
 
 log = logging.getLogger(__name__)
 
+# InfluxDB 1.x macht die Felder eines Punkts nicht atomar fuer Leser
+# sichtbar: Eine Abfrage, die zeitgleich mit dem Schreiben laeuft, kann
+# dB_A_min/max schon sehen, dB_A_avg aber noch nicht (auch trotz
+# ``WHERE dB_A_avg > 0``). read_spl_since laesst deshalb das juengste
+# Ende aus; der naechste Lauf holt es vollstaendig.
+SPL_SETTLE = '10s'
+
 
 class InfluxTsdb(Tsdb):
     def __init__(self, server=None, username=None, password=None,
@@ -63,7 +70,8 @@ class InfluxTsdb(Tsdb):
         since_iso = ns_to_iso_us(since_ns)
         cols, values = self._query_rows(
             "SELECT dB_A_avg, dB_A_min, dB_A_max FROM spl "
-            f"WHERE time > '{since_iso}' AND dB_A_avg > 0 "
+            f"WHERE time > '{since_iso}' AND time < now() - {SPL_SETTLE} "
+            "AND dB_A_avg > 0 "
             f"ORDER BY time ASC LIMIT {int(limit)}")
         out = []
         for v in values:

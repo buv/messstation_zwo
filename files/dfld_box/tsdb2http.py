@@ -206,15 +206,54 @@ def save_bad_batch(rows, response_body):
     logging.warning('bad batch logged to %s', out)
 
 
+# Zeilen ohne dB_A_avg, die juenger sind als das, gelten als "wird gerade
+# geschrieben" (siehe SPL_SETTLE in dfld/tsdb/influx.py) — dort wird der
+# Batch abgeschnitten und der Rest beim naechsten Lauf geholt. Aeltere
+# Zeilen ohne Pegel sind dauerhaft kaputt und werden uebersprungen.
+INCOMPLETE_GRACE_NS = 120 * 10**9
+
+
+def drop_incomplete(rows, now_ns):
+    """Zeilen ohne dB_A_avg aussortieren, bevor sie das Backend ablehnt.
+
+    Returnt (send, consumed, truncated): ``send`` sind die zu sendenden
+    Zeilen, ``consumed`` die Anzahl Zeilen vom Anfang von ``rows``, die
+    damit erledigt sind (gesendet oder als dauerhaft kaputt uebersprungen),
+    ``truncated`` ob an einer frischen, halb geschriebenen Zeile
+    abgeschnitten wurde.
+    """
+    send = []
+    for i, r in enumerate(rows):
+        if r.get('dB_A_avg') is not None:
+            send.append(r)
+            continue
+        if now_ns - r['ts_ns'] < INCOMPLETE_GRACE_NS:
+            logging.info('row at %s not complete yet — stopping batch there',
+                         ns_to_iso_us(r['ts_ns']))
+            return send, i, True
+        logging.warning('skipping row without dB_A_avg at %s',
+                        ns_to_iso_us(r['ts_ns']))
+    return send, len(rows), False
+
+
 def run_once(tsdb):
     """Eine Backfill-Iteration. Returnt True wenn evtl. noch mehr zu holen ist."""
     since_ts = read_state()
-    rows = fetch_chunk(tsdb, since_ts)
-    if not rows:
+    fetched = fetch_chunk(tsdb, since_ts)
+    if not fetched:
         logging.info('nothing to send since %s', since_ts)
         return False
 
-    max_ts = ns_to_iso_us(rows[-1]['ts_ns'])
+    rows, consumed, truncated = drop_incomplete(fetched, time.time_ns())
+    if consumed == 0:
+        return False
+    more = not truncated and len(fetched) >= MAX_BATCH_ROWS
+    if not rows:
+        # Nur dauerhaft kaputte Zeilen — Stand trotzdem vorruecken.
+        write_state(ns_to_iso_us(fetched[consumed - 1]['ts_ns']))
+        return more
+
+    max_ts = ns_to_iso_us(fetched[consumed - 1]['ts_ns'])
     logging.info(
         'fetched %d rows from influx for station=%s window=(%s..%s]',
         len(rows), STATION, since_ts, max_ts,
@@ -239,7 +278,7 @@ def run_once(tsdb):
         write_state(max_ts)
         # Wenn wir das Batch-Limit erreicht haben, koennten weitere
         # Rows warten — direkt nochmal laufen ohne Sleep.
-        return len(rows) >= MAX_BATCH_ROWS
+        return more
 
     if code == 207:
         # Multi-Status: Backend hat valide Zeilen geschluckt, einige
@@ -251,7 +290,7 @@ def run_once(tsdb):
         )
         save_bad_batch(rows, body)
         write_state(max_ts)
-        return len(rows) >= MAX_BATCH_ROWS
+        return more
 
     if code == 403:
         logging.error(
